@@ -144,10 +144,12 @@ DEFAULT_STAGE2_PROBE_DIR: Path = DEFAULT_STAGE2_DIR / "semantic_probe"
 DEFAULT_STAGE2_FUSION_DIR: Path = DEFAULT_STAGE2_DIR / "fusion_baseline"
 DEFAULT_STAGE2_ABLATION_DIR: Path = DEFAULT_STAGE2_DIR / "ablation"
 DEFAULT_STAGE2_DROPOUT_DIR: Path = DEFAULT_STAGE2_DIR / "branch_dropout"
+DEFAULT_STAGE2_GATED_DIR: Path = DEFAULT_STAGE2_DIR / "gated_fusion"
 DEFAULT_STAGE2_EVAL_DIR: Path = DEFAULT_STAGE2_DIR / "evaluation"
 
 DEFAULT_FUSION_CKPT: Path = DEFAULT_STAGE2_FUSION_DIR / "best_fusion.pth"
 DEFAULT_DROPOUT_CKPT: Path = DEFAULT_STAGE2_DROPOUT_DIR / "best_fusion_dropout.pth"
+DEFAULT_GATED_CKPT: Path = DEFAULT_STAGE2_GATED_DIR / "best_fusion_gated.pth"
 
 DEFAULT_JPEG_QUALITIES: Tuple[int, ...] = (90, 70, 50, 30)
 
@@ -880,15 +882,20 @@ def build_stage2_eval_loader(
     eval_batch_size: int = 256,
     num_workers: int = 0,
     pin_memory: Optional[bool] = None,
+    preloaded_payloads: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Tuple[DataLoader, CachedFeatureDataset, Dict[str, Any]]:
     """Tạo DataLoader chế độ đánh giá (`val` hoặc `test`, Clean hoặc JPEG `90/70/50/30`)."""
     norm_branches = normalize_branch_selection(active_branches)
-    payloads, align_info = load_aligned_branch_caches(
-        cache_dir=cache_dir,
-        branches=norm_branches,
-        split=split,
-        jpeg_quality=jpeg_quality,
-    )
+    if preloaded_payloads is not None and all(br in preloaded_payloads for br in norm_branches):
+        payloads = {br: preloaded_payloads[br] for br in norm_branches}
+        align_info = verify_cross_branch_alignment(payloads)
+    else:
+        payloads, align_info = load_aligned_branch_caches(
+            cache_dir=cache_dir,
+            branches=norm_branches,
+            split=split,
+            jpeg_quality=jpeg_quality,
+        )
     ds = CachedFeatureDataset(
         cache_payloads=payloads,
         active_branches=norm_branches,
@@ -912,7 +919,322 @@ def build_stage2_eval_loader(
 
 
 # ==============================================================================
-# ĐIỀU PHỐI HUẤN LUYỆN 1 THỰC NGHIỆM STAGE 2 (PROBE / FUSION / ABLATION / DROPOUT)
+# HÀM MẤT MÁT TỔ HỢP STAGE 2 & HIỆU CHUẨN HẬU NGHIỆM KHÔNG RÒ RỈ (ZERO-LEAKAGE)
+# ==============================================================================
+class Stage2CompositeBCELoss(nn.Module):
+    """
+    Hàm mất mát nhị phân mở rộng cho Giai đoạn 2 (tương thích 100% với `engine.fit()`):
+      1. Hỗ trợ `label_smoothing` tùy chọn (`eps >= 0.0`, mặc định `0.0`).
+      2. Hỗ trợ `Auxiliary Non-Spatial Consistency Loss` (`aux_no_spatial_weight in [0, 1)`):
+         Trong lúc `model.training == True`, nếu mô hình `FusionMLP` có mặt nhánh `spatial`
+         và có >= 2 nhánh hoạt động, kết hợp:
+           `L_bce = (1 - w) * BCE(z_full, y) + w * BCE(z_no_spatial, y)`
+         để ép mạng cổng (`gate_net`) và các tầng ẩn MLP học phân loại chính xác ngay cả
+         khi nhánh `spatial` bị xóa về 0, ngăn chặn triệt để hiện tượng `Spatial Dominance`.
+      3. Hỗ trợ `Anti-Gate-Collapse Regularization` (Giai đoạn A):
+         - `gate_mean_balance_weight`: phạt độ lệch trung bình theo batch của từng nhánh
+           khỏi tâm cân bằng 1.0: `lambda_mean * mean((mean_batch(g) - 1)^2)` -> chặn mạng cổng
+           sụp đổ thành hằng số bão hòa (ví dụ `CLIP -> 1.999, Spa -> 0.15, FFT -> 0.05`)
+           mà vẫn cho phép từng ảnh riêng lẻ tự do điều chỉnh trọng số thích ứng.
+         - `gate_reg_weight`: co nhẹ theo từng mẫu `lambda_reg * mean((g - 1)^2)`.
+         Khi `model.eval()`, tự động quay về 100% `BCEWithLogitsLoss` chuẩn trên logit chính.
+    """
+
+    def __init__(
+        self,
+        model: Optional[nn.Module] = None,
+        aux_no_spatial_weight: float = 0.0,
+        label_smoothing: float = 0.0,
+        gate_mean_balance_weight: float = 0.0,
+        gate_reg_weight: float = 0.0,
+        gate_floor: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        if not (0.0 <= float(aux_no_spatial_weight) < 1.0):
+            raise ValueError(
+                f"`aux_no_spatial_weight` phải thuộc [0.0, 1.0), nhận được: {aux_no_spatial_weight}"
+            )
+        if not (0.0 <= float(label_smoothing) < 1.0):
+            raise ValueError(
+                f"`label_smoothing` phải thuộc [0.0, 1.0), nhận được: {label_smoothing}"
+            )
+        if float(gate_mean_balance_weight) < 0.0:
+            raise ValueError(
+                f"`gate_mean_balance_weight` phải >= 0.0, nhận được: {gate_mean_balance_weight}"
+            )
+        if float(gate_reg_weight) < 0.0:
+            raise ValueError(
+                f"`gate_reg_weight` phải >= 0.0, nhận được: {gate_reg_weight}"
+            )
+        if gate_floor is not None:
+            gf_val = float(gate_floor)
+            if not math.isfinite(gf_val) or not (0.0 < gf_val <= 1.0):
+                raise ValueError(f"`gate_floor` phải thuộc (0.0, 1.0], nhận được: {gate_floor}")
+        else:
+            gf_val = None
+        # Lưu dưới dạng tham chiếu nội bộ trong list để không đăng ký model làm submodule đệ quy
+        self._model_ref: List[Optional[nn.Module]] = [model]
+        self.aux_no_spatial_weight: float = float(aux_no_spatial_weight)
+        self.label_smoothing: float = float(label_smoothing)
+        self.gate_mean_balance_weight: float = float(gate_mean_balance_weight)
+        self.gate_reg_weight: float = float(gate_reg_weight)
+        self.gate_floor: Optional[float] = gf_val
+
+        if model is not None and isinstance(model, FusionMLP):
+            if (
+                self.aux_no_spatial_weight > 0.0
+                and "spatial" in model.active_branches
+                and len(model.active_branches) >= 2
+            ):
+                model._enable_aux_no_spatial = True
+            if (
+                model.use_adaptive_gating
+                and (self.gate_mean_balance_weight > 0.0 or self.gate_reg_weight > 0.0)
+            ):
+                model._enable_gate_tracking = True
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        y = targets.float()
+        model_obj = self._model_ref[0]
+        is_training = bool(model_obj.training) if model_obj is not None else self.training
+        if self.label_smoothing > 0.0 and is_training:
+            y = y * (1.0 - self.label_smoothing) + 0.5 * self.label_smoothing
+
+        main_loss = torch.nn.functional.binary_cross_entropy_with_logits(logits.float(), y)
+        total_loss = main_loss
+
+        if model_obj is not None and model_obj.training:
+            if self.aux_no_spatial_weight > 0.0:
+                aux_logits = getattr(model_obj, "_last_no_spatial_logits", None)
+                if isinstance(aux_logits, torch.Tensor):
+                    model_obj._last_no_spatial_logits = None
+                    aux_loss = torch.nn.functional.binary_cross_entropy_with_logits(aux_logits.float(), y)
+                    w = self.aux_no_spatial_weight
+                    total_loss = (1.0 - w) * main_loss + w * aux_loss
+
+            if self.gate_mean_balance_weight > 0.0 or self.gate_reg_weight > 0.0:
+                g_tensor = getattr(model_obj, "_last_gate_tensor", None)
+                if isinstance(g_tensor, torch.Tensor):
+                    model_obj._last_gate_tensor = None
+                    g_f = g_tensor.float()
+                    if self.gate_mean_balance_weight > 0.0:
+                        if self.gate_floor is not None:
+                            # One-Sided Gate Floor Penalty: chỉ chống sập cổng dưới `gate_floor`,
+                            # không ép kéo nhánh yếu lên 1.0 hay kéo nhánh mạnh xuống 1.0.
+                            batch_mean_pen = (torch.relu(self.gate_floor - g_f.mean(dim=0)) ** 2).mean()
+                        else:
+                            batch_mean_pen = ((g_f.mean(dim=0) - 1.0) ** 2).mean()
+                        total_loss = total_loss + self.gate_mean_balance_weight * batch_mean_pen
+                    if self.gate_reg_weight > 0.0:
+                        sample_pen = ((g_f - 1.0) ** 2).mean()
+                        total_loss = total_loss + self.gate_reg_weight * sample_pen
+
+        return total_loss
+
+
+def _fit_temperature_nll_on_val(
+    raw_logits_np: np.ndarray,
+    targets_np: np.ndarray,
+    min_temperature: float = 0.5,
+    max_temperature: float = 20.0,
+) -> Tuple[float, float, float]:
+    """
+    Hiệu chuẩn Post-hoc NLL Temperature Scaling (`T*`) trên tập Validation Known
+    (Guo et al., ICML 2017; Yang et al., AAAI 2026):
+      - Tìm `T* = argmin_{T in [min_T, max_T]} BCEWithLogitsLoss(z_raw / T, y)` bằng L-BFGS
+        (có fallback quét lưới 1D đảm bảo hội tụ đơn điệu và hữu hạn 100%).
+      - Bảo toàn 100% thứ tự xếp hạng (`ROC-AUC` bất biến tuyệt đối), chỉ nén biên độ logit
+        cực đoan và chỉnh xác suất về gần thực tế hơn.
+    """
+    z_t = torch.from_numpy(np.asarray(raw_logits_np, dtype=np.float64))
+    y_t = torch.from_numpy(np.asarray(targets_np, dtype=np.float64))
+
+    with torch.no_grad():
+        nll_before = float(torch.nn.functional.binary_cross_entropy_with_logits(z_t, y_t).item())
+
+    # Khởi tạo thông minh bằng quét lưới log-space thô để L-BFGS luôn rơi đúng thung lũng lồi
+    grid_vals = np.geomspace(min_temperature, max_temperature, num=40)
+    best_t = 1.0
+    best_nll = nll_before
+    with torch.no_grad():
+        for cand_t in grid_vals:
+            cand_nll = float(
+                torch.nn.functional.binary_cross_entropy_with_logits(z_t / float(cand_t), y_t).item()
+            )
+            if math.isfinite(cand_nll) and cand_nll < best_nll:
+                best_nll = cand_nll
+                best_t = float(cand_t)
+
+    log_t = torch.tensor([math.log(best_t)], dtype=torch.float64, requires_grad=True)
+    optimizer = torch.optim.LBFGS(
+        [log_t],
+        lr=0.5,
+        max_iter=100,
+        line_search_fn="strong_wolfe",
+    )
+
+    def _closure() -> torch.Tensor:
+        optimizer.zero_grad()
+        temp = torch.exp(log_t).clamp(min=min_temperature, max=max_temperature)
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(z_t / temp, y_t)
+        loss.backward()
+        return loss
+
+    try:
+        optimizer.step(_closure)
+        with torch.no_grad():
+            opt_t = float(torch.exp(log_t).clamp(min=min_temperature, max=max_temperature).item())
+            opt_nll = float(torch.nn.functional.binary_cross_entropy_with_logits(z_t / opt_t, y_t).item())
+        if math.isfinite(opt_t) and math.isfinite(opt_nll) and opt_nll <= best_nll:
+            best_t = opt_t
+            best_nll = opt_nll
+    except Exception:
+        pass
+
+    return float(best_t), float(nll_before), float(best_nll)
+
+
+def calibrate_stage2_model_on_val(
+    model: FusionMLP,
+    val_loader: DataLoader,
+    device: torch.device,
+    target_val_real_fpr: float = 0.02,
+    fit_temperature: bool = True,
+    min_temperature: float = 0.5,
+    max_temperature: float = 20.0,
+    use_amp: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+) -> Dict[str, Any]:
+    """
+    Hiệu chuẩn hậu nghiệm Hai Chế Độ (Dual-Mode Post-hoc Calibration) trên tập Validation Known
+    (ZERO TEST LEAKAGE — tuyệt đối chỉ dùng `Validation Known`, không chạm Test hay Unseen):
+      1. Post-hoc NLL Temperature Scaling (`T*`):
+         Ước lượng `T*` tối ưu hóa Binary Cross-Entropy (NLL) trên toàn bộ tập Validation Known
+         để nén biên độ logit cực đoan mà bảo toàn 100% ROC-AUC.
+      2. Ước lượng ngưỡng chuẩn Benchmark `tau*`:
+         `tau* = Quantile_{1 - target_val_real_fpr}(z_{Val, Real})` (mặc định phân vị 98% tương ứng
+         `Target FPR = 2.0%` trên `Val Real MS_COCO`).
+      3. Tách biệt rạch ròi 2 chế độ vận hành gắn vào buffer của `FusionMLP`:
+         - Chế độ mặc định AN TOÀN OOD (`forward()`): `logit_shift = 0.0`, `temperature = T*`
+           (`z_safe = z_raw / T*`) -> tránh bẫy `tau*` theo MS_COCO làm lật ngược ảnh thật ngoài đời.
+         - Chế độ hiệu chuẩn BENCHMARK (`benchmark_logit_shift = tau*`):
+           `z_bench = (z_raw - tau*) / T*` -> lưu sẵn trong checkpoint để đánh giá & báo cáo
+           song song trên Defactify Benchmark (Zero Test Leakage).
+    """
+    if not (0.0 < float(target_val_real_fpr) < 0.5):
+        raise ValueError(
+            f"`target_val_real_fpr` phải thuộc (0.0, 0.5), nhận được: {target_val_real_fpr}"
+        )
+
+    model.eval()
+    amp_enabled = bool(use_amp and device.type == "cuda")
+
+    all_raw_logits: List[torch.Tensor] = []
+    all_targets: List[torch.Tensor] = []
+    all_models: List[str] = []
+
+    with torch.inference_mode():
+        for batch in val_loader:
+            x = batch[model.input_key].to(device, non_blocking=True)
+            y = batch["label_a"].to(device, non_blocking=True).float()
+            if amp_enabled:
+                with torch.amp.autocast("cuda", dtype=amp_dtype):
+                    raw_l = model.forward_raw_logits(x)
+            else:
+                raw_l = model.forward_raw_logits(x)
+
+            all_raw_logits.append(raw_l.detach().float().cpu())
+            all_targets.append(y.detach().float().cpu())
+            all_models.extend([str(m) for m in batch["model_name"]])
+
+    raw_logits_np = torch.cat(all_raw_logits, dim=0).numpy()
+    targets_np = torch.cat(all_targets, dim=0).numpy()
+    models_np = np.asarray(all_models, dtype=object)
+
+    # Kiểm định nghiêm ngặt không có bất kỳ mẫu Unseen nào trong tập Validation dùng để hiệu chuẩn
+    unseen_in_val = [g for g in UNSEEN_GENERATORS if bool((models_np == g).any())]
+    if unseen_in_val:
+        raise RuntimeError(
+            f"[VI PHẠM ZERO-LEAKAGE] Phát hiện bộ sinh Unseen {unseen_in_val} trong tập Validation hiệu chuẩn!"
+        )
+
+    real_mask = (models_np == REAL_MODEL_NAME) | (targets_np == 0.0)
+    if not bool(real_mask.any()):
+        raise RuntimeError("Không tìm thấy mẫu Real nào trong `val_loader` để ước lượng ngưỡng hiệu chuẩn!")
+
+    # 1. Post-hoc NLL Temperature Scaling trên toàn bộ Validation Known
+    if fit_temperature:
+        t_opt, val_nll_before, val_nll_after = _fit_temperature_nll_on_val(
+            raw_logits_np=raw_logits_np,
+            targets_np=targets_np,
+            min_temperature=min_temperature,
+            max_temperature=max_temperature,
+        )
+    else:
+        z_t = torch.from_numpy(np.asarray(raw_logits_np, dtype=np.float64))
+        y_t = torch.from_numpy(np.asarray(targets_np, dtype=np.float64))
+        val_nll_before = float(torch.nn.functional.binary_cross_entropy_with_logits(z_t, y_t).item())
+        t_opt = 1.0
+        val_nll_after = val_nll_before
+
+    # 2. Phân vị 1 - target_fpr trên Val Real cho chế độ Benchmark Defactify
+    val_real_logits = raw_logits_np[real_mask]
+    quantile_level = 1.0 - float(target_val_real_fpr)
+    tau_star = float(np.quantile(val_real_logits, quantile_level))
+
+    raw_metrics = compute_binary_metrics(targets_np, raw_logits_np, from_logits=True)
+    t_scaled_logits_np = raw_logits_np / t_opt
+    t_scaled_metrics = compute_binary_metrics(targets_np, t_scaled_logits_np, from_logits=True)
+    bench_logits_np = (raw_logits_np - tau_star) / t_opt
+    bench_metrics = compute_binary_metrics(targets_np, bench_logits_np, from_logits=True)
+
+    # 3. Gắn chế độ mặc định AN TOÀN OOD (`logit_shift=0.0`, `temperature=T*`)
+    #    và lưu song song `benchmark_logit_shift=tau*` trong checkpoint
+    model.set_posthoc_calibration(
+        logit_shift=0.0,
+        temperature=t_opt,
+        benchmark_logit_shift=tau_star,
+    )
+
+    return {
+        "calibration_method": "dual_mode_val_nll_temperature_scaling_and_val_real_quantile",
+        "default_operating_mode": "ood_safe_t_scaled_tau0",
+        "benchmark_operating_mode": "val_real_target_fpr_quantile_t_scaled",
+        "calibration_split": "val",
+        "zero_test_leakage_verified": True,
+        "target_val_real_fpr": float(target_val_real_fpr),
+        "quantile_level": float(quantile_level),
+        "default_logit_shift": 0.0,
+        "estimated_logit_shift_tau": float(tau_star),
+        "scaled_logit_shift_tau_over_T": float(tau_star / t_opt),
+        "temperature_nll_val": float(t_opt),
+        "temperature": float(t_opt),
+        "val_nll_before_t": float(val_nll_before),
+        "val_nll_after_t": float(val_nll_after),
+        "val_total_samples": int(len(targets_np)),
+        "val_real_samples": int(real_mask.sum()),
+        "val_raw_logit_min": float(np.min(raw_logits_np)),
+        "val_raw_logit_max": float(np.max(raw_logits_np)),
+        "val_t_scaled_logit_min": float(np.min(t_scaled_logits_np)),
+        "val_t_scaled_logit_max": float(np.max(t_scaled_logits_np)),
+        "val_real_logit_mean": float(np.mean(val_real_logits)),
+        "val_real_logit_std": float(np.std(val_real_logits)),
+        "val_real_logit_quantiles": {
+            "q50": float(np.quantile(val_real_logits, 0.50)),
+            "q90": float(np.quantile(val_real_logits, 0.90)),
+            "q95": float(np.quantile(val_real_logits, 0.95)),
+            "q975": float(np.quantile(val_real_logits, 0.975)),
+            "q98": float(np.quantile(val_real_logits, 0.98)),
+            "q99": float(np.quantile(val_real_logits, 0.99)),
+        },
+        "val_metrics_raw_tau0": raw_metrics,
+        "val_metrics_t_scaled_tau0": t_scaled_metrics,
+        "val_metrics_calibrated_tau_star": bench_metrics,
+    }
+
+
+# ==============================================================================
+# ĐIỀU PHỐI HUẤN LUYỆN 1 THỰC NGHIỆM STAGE 2 (PROBE / FUSION / ABLATION / DROPOUT / GATED)
 # ==============================================================================
 def run_stage2_training_experiment(
     experiment_name: str,
@@ -928,6 +1250,19 @@ def run_stage2_training_experiment(
     hidden_dims: Sequence[int] = (512, 128),
     hidden_dropouts: Sequence[float] = (0.3, 0.2),
     linear_dropout: Optional[float] = 0.0,
+    balance_branch_energy: bool = False,
+    energy_reference_dim: float = 512.0,
+    use_adaptive_gating: bool = False,
+    gate_hidden_dim: int = 64,
+    gate_dropout: float = 0.2,
+    spatial_dropout_p: Optional[float] = None,
+    aux_no_spatial_weight: float = 0.0,
+    gate_mean_balance_weight: float = 0.0,
+    gate_reg_weight: float = 0.0,
+    gate_floor: Optional[float] = None,
+    label_smoothing: float = 0.0,
+    posthoc_calibrate_on_val: bool = False,
+    target_val_real_fpr: float = 0.02,
     lr: Optional[float] = None,
     weight_decay: Optional[float] = None,
     warmup_epochs: Optional[int] = None,
@@ -953,6 +1288,8 @@ def run_stage2_training_experiment(
     - Khởi tạo `AdamW` (tách `weight_decay=0.0` cho `LayerNorm` & `bias`) + `CosineAnnealingLR`.
     - Chạy `fit()` của `engine.py`, chọn `best_checkpoint` thuần túy theo Validation Known `ROC-AUC`
       (phân xử hòa bằng `Balanced Accuracy`).
+    - (Nếu `posthoc_calibrate_on_val=True`): Tự động ước lượng ngưỡng `tau*` trên tập Validation Known
+      (Zero Test Leakage) và lưu kèm vào `best_*.pth` + `calibration_report.json`.
     - Xuất đầy đủ `best_*.pth`, `last_*.pth`, `history.csv`, `history.json`, `config.json`.
     """
     t0 = time.time()
@@ -987,6 +1324,12 @@ def run_stage2_training_experiment(
         hidden_dims=hidden_dims,
         hidden_dropouts=hidden_dropouts,
         linear_dropout=linear_dropout if ht == "linear" else None,
+        balance_branch_energy=bool(balance_branch_energy) if ht == "mlp" else False,
+        energy_reference_dim=float(energy_reference_dim),
+        use_adaptive_gating=bool(use_adaptive_gating) if ht == "mlp" else False,
+        gate_hidden_dim=int(gate_hidden_dim),
+        gate_dropout=float(gate_dropout),
+        spatial_dropout_p=spatial_dropout_p if ht == "mlp" else None,
     ).to(device)
 
     train_loader, val_loader, cache_meta = build_stage2_dataloaders(
@@ -1026,7 +1369,20 @@ def run_stage2_training_experiment(
         "trainable_params": int(model.count_parameters(trainable_only=True)),
         "total_params": int(model.count_parameters(trainable_only=False)),
         "branch_dropout_p": float(getattr(model, "branch_dropout_p", 0.0)),
+        "spatial_dropout_p": getattr(model, "spatial_dropout_p", None),
         "min_active_branches": int(getattr(model, "min_active_branches", 1)),
+        "balance_branch_energy": bool(getattr(model, "balance_branch_energy", False)),
+        "energy_reference_dim": float(getattr(model, "energy_reference_dim", 512.0)),
+        "use_adaptive_gating": bool(getattr(model, "use_adaptive_gating", False)),
+        "gate_hidden_dim": int(getattr(model, "gate_hidden_dim", 64)),
+        "gate_dropout": float(getattr(model, "gate_dropout", 0.2)),
+        "aux_no_spatial_weight": float(aux_no_spatial_weight),
+        "gate_mean_balance_weight": float(gate_mean_balance_weight),
+        "gate_reg_weight": float(gate_reg_weight),
+        "gate_floor": float(gate_floor) if gate_floor is not None else None,
+        "label_smoothing": float(label_smoothing),
+        "posthoc_calibrate_on_val": bool(posthoc_calibrate_on_val),
+        "target_val_real_fpr": float(target_val_real_fpr),
         "hidden_dims": list(hidden_dims) if ht == "mlp" else [],
         "hidden_dropouts": list(hidden_dropouts) if ht == "mlp" else [],
         "linear_dropout": float(getattr(model, "dropout_rate", 0.0)) if ht == "linear" else None,
@@ -1068,6 +1424,20 @@ def run_stage2_training_experiment(
         f"Chiều đầu vào={model.input_feature_dim} -> Logit (B,) | "
         f"Tham số học={model.count_parameters(trainable_only=True):,}"
     )
+    if ht == "mlp" and (
+        balance_branch_energy
+        or use_adaptive_gating
+        or spatial_dropout_p is not None
+        or aux_no_spatial_weight > 0.0
+        or gate_mean_balance_weight > 0.0
+        or gate_reg_weight > 0.0
+    ):
+        print(
+            f"  + Cơ chế Nâng cấp : EnergyBalance={balance_branch_energy} | AdaptiveGate={use_adaptive_gating} | "
+            f"Drop(spa={spatial_dropout_p if spatial_dropout_p is not None else branch_dropout_p}, other={branch_dropout_p}) | "
+            f"AuxNoSpa={aux_no_spatial_weight} | GateBal(mean={gate_mean_balance_weight}, reg={gate_reg_weight}, floor={gate_floor}) | "
+            f"LabelSmooth={label_smoothing} | ValCalibrate={posthoc_calibrate_on_val} (FPR={target_val_real_fpr*100:.1f}%)"
+        )
     print(
         f"  + Tối ưu hóa      : AdamW(lr={resolved_lr:.1e}, wd={resolved_wd:.1e}, LayerNorm/bias wd=0.0) | "
         f"Warmup={resolved_warmup} ep | Total={resolved_epochs} ep | Patience={resolved_patience}"
@@ -1110,6 +1480,12 @@ def run_stage2_training_experiment(
                 hidden_dims=hidden_dims,
                 hidden_dropouts=hidden_dropouts,
                 linear_dropout=linear_dropout if ht == "linear" else None,
+                balance_branch_energy=bool(balance_branch_energy) if ht == "mlp" else False,
+                energy_reference_dim=float(energy_reference_dim),
+                use_adaptive_gating=bool(use_adaptive_gating) if ht == "mlp" else False,
+                gate_hidden_dim=int(gate_hidden_dim),
+                gate_dropout=float(gate_dropout),
+                spatial_dropout_p=spatial_dropout_p if ht == "mlp" else None,
             ).to(device)
 
     optimizer, scheduler = build_stage2_optimizer_and_scheduler(
@@ -1126,7 +1502,22 @@ def run_stage2_training_experiment(
         secondary_metric="balanced_acc",
         mode="max",
     )
-    criterion = nn.BCEWithLogitsLoss()
+    if (
+        aux_no_spatial_weight > 0.0
+        or label_smoothing > 0.0
+        or gate_mean_balance_weight > 0.0
+        or gate_reg_weight > 0.0
+    ):
+        criterion: nn.Module = Stage2CompositeBCELoss(
+            model=model,
+            aux_no_spatial_weight=aux_no_spatial_weight,
+            label_smoothing=label_smoothing,
+            gate_mean_balance_weight=gate_mean_balance_weight,
+            gate_reg_weight=gate_reg_weight,
+            gate_floor=gate_floor,
+        )
+    else:
+        criterion = nn.BCEWithLogitsLoss()
 
     fit_result = fit(
         model=model,
@@ -1154,21 +1545,56 @@ def run_stage2_training_experiment(
     if best_fp.is_file():
         load_checkpoint(best_fp, model, device=device, restore_rng=False)
 
-    if mirror_best_ckpt_path is not None and best_fp.is_file():
-        mirror_fp = Path(mirror_best_ckpt_path)
-        mirror_fp.parent.mkdir(parents=True, exist_ok=True)
-        if mirror_fp.resolve() != best_fp.resolve():
-            shutil.copy2(best_fp, mirror_fp)
+    eval_criterion = nn.BCEWithLogitsLoss()
+    calibration_report: Optional[Dict[str, Any]] = None
+    if posthoc_calibrate_on_val and isinstance(model, FusionMLP):
+        calibration_report = calibrate_stage2_model_on_val(
+            model=model,
+            val_loader=val_loader,
+            device=device,
+            target_val_real_fpr=float(target_val_real_fpr),
+            use_amp=amp_enabled,
+            amp_dtype=amp_dtype,
+        )
+        config_dict["model_config"] = model.get_config()
+        config_dict["calibration_report"] = calibration_report
+        save_json(calibration_report, out_dir / "calibration_report.json")
+        print(
+            f"  + [Zero-Leakage Dual-Mode Val Calibration] "
+            f"T*={calibration_report['temperature_nll_val']:.4f} "
+            f"(Val NLL: {calibration_report['val_nll_before_t']:.4f} -> {calibration_report['val_nll_after_t']:.4f}) | "
+            f"Default OOD-Safe (tau=0, T*): Val Bal-ACC={calibration_report['val_metrics_t_scaled_tau0']['balanced_acc']*100:.2f}% | "
+            f"Benchmark (FPR={target_val_real_fpr*100:.1f}%, tau*={calibration_report['estimated_logit_shift_tau']:.4f}, "
+            f"tau*/T*={calibration_report['scaled_logit_shift_tau_over_T']:.4f}): "
+            f"Val Bal-ACC={calibration_report['val_metrics_calibrated_tau_star']['balanced_acc']*100:.2f}%"
+        )
 
     val_loss, val_metrics, val_per_gen = evaluate(
         model=model,
         loader=val_loader,
-        criterion=criterion,
+        criterion=eval_criterion,
         device=device,
         amp_dtype=amp_dtype,
         use_amp=amp_enabled,
         compute_per_generator=True,
     )
+
+    # Nếu có hiệu chuẩn hậu nghiệm, cập nhật lại best_fp với buffer calibration_shift & config mới
+    if calibration_report is not None and best_fp.is_file():
+        ckpt_payload = torch.load(best_fp, map_location="cpu", weights_only=False)
+        ckpt_payload["model_state_dict"] = {
+            k: v.detach().cpu() for k, v in model.state_dict().items()
+        }
+        ckpt_payload["config"] = config_dict
+        ckpt_payload["calibration_report"] = calibration_report
+        ckpt_payload["metrics_calibrated"] = val_metrics
+        torch.save(ckpt_payload, best_fp)
+
+    if mirror_best_ckpt_path is not None and best_fp.is_file():
+        mirror_fp = Path(mirror_best_ckpt_path)
+        mirror_fp.parent.mkdir(parents=True, exist_ok=True)
+        if mirror_fp.resolve() != best_fp.resolve():
+            shutil.copy2(best_fp, mirror_fp)
 
     elapsed_total = time.time() - t0
     new_history_records = fit_result.get("history", [])
@@ -1196,6 +1622,7 @@ def run_stage2_training_experiment(
             "best_val_loss": float(val_loss),
             "best_val_metrics": val_metrics,
             "best_val_per_generator": val_per_gen,
+            "calibration_report": calibration_report,
             "history": history_records,
         },
         history_json_fp,
@@ -1222,13 +1649,14 @@ def run_stage2_training_experiment(
         "val_loss": float(val_loss),
         "val_metrics": val_metrics,
         "val_per_generator": val_per_gen,
+        "calibration_report": calibration_report,
         "history": history_records,
         "elapsed_sec": float(elapsed_total),
     }
 
 
 # ==============================================================================
-# CÁC PIPELINE CHUYÊN BIỆT: SEMANTIC PROBE, FUSION BASELINE, DROPOUT, ABLATION
+# CÁC PIPELINE CHUYÊN BIỆT: SEMANTIC PROBE, FUSION BASELINE, DROPOUT, GATED, ABLATION
 # ==============================================================================
 def train_semantic_probe(
     cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
@@ -1359,6 +1787,7 @@ def train_branch_dropout_experiment(
     device: Optional[torch.device] = None,
     use_amp: Optional[bool] = None,
     resume_from: Optional[Union[str, Path]] = None,
+    run_sanity_check: bool = False,
 ) -> Dict[str, Any]:
     """
     Thí nghiệm Ablation Branch Dropout (`branch_dropout_p = 0.15`, `min_active_branches = 2`):
@@ -1395,6 +1824,97 @@ def train_branch_dropout_experiment(
         device=device,
         use_amp=use_amp,
         resume_from=resume_from,
+        run_sanity_check=run_sanity_check,
+    )
+
+
+def train_gated_fusion_experiment(
+    cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
+    gated_dir: Union[str, Path] = DEFAULT_STAGE2_GATED_DIR,
+    branch_dropout_p: float = 0.10,
+    spatial_dropout_p: float = 0.25,
+    min_active_branches: int = 2,
+    balance_branch_energy: bool = True,
+    energy_reference_dim: float = 512.0,
+    use_adaptive_gating: bool = True,
+    gate_hidden_dim: int = 64,
+    gate_dropout: float = 0.2,
+    aux_no_spatial_weight: float = 0.10,
+    gate_mean_balance_weight: float = 0.05,
+    gate_reg_weight: float = 0.005,
+    gate_floor: Optional[float] = None,
+    label_smoothing: float = 0.0,
+    posthoc_calibrate_on_val: bool = True,
+    target_val_real_fpr: float = 0.02,
+    lr: Optional[float] = None,
+    weight_decay: Optional[float] = None,
+    warmup_epochs: Optional[int] = None,
+    epochs: Optional[int] = None,
+    patience: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    eval_batch_size: Optional[int] = None,
+    num_workers: Optional[int] = None,
+    flip_prob: Optional[float] = None,
+    seed: int = 42,
+    device: Optional[torch.device] = None,
+    use_amp: Optional[bool] = None,
+    resume_from: Optional[Union[str, Path]] = None,
+    run_sanity_check: bool = False,
+) -> Dict[str, Any]:
+    """
+    Huấn luyện kiến trúc Cải tiến Stage 2 (Giai đoạn A — Hoàn thiện & Chỉnh chuẩn):
+      1. Cân bằng năng lượng L2 không tham số giữa 3 nhánh (`sqrt(512 / d_b)` sau `LayerNorm`).
+      2. Mạng cổng điều tiết thích ứng (`Adaptive Residual Fusion Regulator`, CO-SPY CVPR 2025)
+         kèm `Batch-Mean Gate Balance Regularization` (`lambda_mean=0.05`, `lambda_reg=0.005`)
+         chống sụp đổ cổng (Gate Collapse).
+      3. Asymmetric Branch Dropout điểm ngọt (`p_spatial=0.25`, `p_semantic=p_spectral=0.10`,
+         `min_active=2`) kèm `Auxiliary Non-Spatial Loss` (`weight=0.10`) chống `Spatial Dominance`.
+      4. Hiệu chuẩn Hậu nghiệm Hai Chế Độ trên tập Validation Known (Zero Test Leakage):
+         - Mặc định An toàn OOD: `logit_shift=0.0`, `temperature=T*` (NLL Temperature Scaling).
+         - Hiệu chuẩn Benchmark: lưu song song `benchmark_logit_shift=tau*` (Target Val Real FPR=2%).
+         Lưu tại `checkpoints/stage2/gated_fusion/best_fusion_gated.pth`.
+    """
+    out_dir = Path(gated_dir)
+    best_fp = out_dir / "best_fusion_gated.pth"
+    last_fp = out_dir / "last_fusion_gated.pth"
+
+    return run_stage2_training_experiment(
+        experiment_name="fusion_gated",
+        active_branches=BRANCH_ORDER,
+        head_type="mlp",
+        output_dir=out_dir,
+        best_ckpt_path=best_fp,
+        last_ckpt_path=last_fp,
+        cache_dir=cache_dir,
+        branch_dropout_p=float(branch_dropout_p),
+        spatial_dropout_p=float(spatial_dropout_p),
+        min_active_branches=int(min_active_branches),
+        balance_branch_energy=bool(balance_branch_energy),
+        energy_reference_dim=float(energy_reference_dim),
+        use_adaptive_gating=bool(use_adaptive_gating),
+        gate_hidden_dim=int(gate_hidden_dim),
+        gate_dropout=float(gate_dropout),
+        aux_no_spatial_weight=float(aux_no_spatial_weight),
+        gate_mean_balance_weight=float(gate_mean_balance_weight),
+        gate_reg_weight=float(gate_reg_weight),
+        gate_floor=float(gate_floor) if gate_floor is not None else None,
+        label_smoothing=float(label_smoothing),
+        posthoc_calibrate_on_val=bool(posthoc_calibrate_on_val),
+        target_val_real_fpr=float(target_val_real_fpr),
+        lr=lr,
+        weight_decay=weight_decay,
+        warmup_epochs=warmup_epochs,
+        epochs=epochs,
+        patience=patience,
+        batch_size=batch_size,
+        eval_batch_size=eval_batch_size,
+        num_workers=num_workers,
+        flip_prob=flip_prob,
+        seed=seed,
+        device=device,
+        use_amp=use_amp,
+        resume_from=resume_from,
+        run_sanity_check=run_sanity_check,
     )
 
 
@@ -1414,6 +1934,8 @@ def run_ablation_study(
     seed: int = 42,
     device: Optional[torch.device] = None,
     use_amp: Optional[bool] = None,
+    run_sanity_check: bool = False,
+    skip_existing: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Thực hiện Ablation Study trên đủ 7 tổ hợp nhánh (`ALL_ABLATION_COMBINATIONS`):
@@ -1436,6 +1958,20 @@ def run_ablation_study(
         combo_dir = ablation_root / slug
         best_fp = combo_dir / f"best_{slug}.pth"
         last_fp = combo_dir / f"last_{slug}.pth"
+
+        if skip_existing and best_fp.is_file():
+            print(
+                f"\n---> [Ablation {idx}/{len(combinations)}] [SKIP] Tổ hợp '{slug}' đã có sẵn checkpoint '{best_fp}'."
+            )
+            ckpt_meta = torch.load(best_fp, map_location="cpu", weights_only=False)
+            results[slug] = {
+                "experiment_name": f"ablation_{slug}",
+                "skipped_existing": True,
+                "best_checkpoint_path": str(best_fp),
+                "config": ckpt_meta.get("config", {}),
+                "best_epoch": ckpt_meta.get("epoch", None),
+            }
+            continue
 
         print(f"\n---> [Ablation {idx}/{len(combinations)}] Tổ hợp '{slug}': {list(norm_combo)}")
         res = run_stage2_training_experiment(
@@ -1460,6 +1996,7 @@ def run_ablation_study(
             seed=seed,
             device=device,
             use_amp=use_amp,
+            run_sanity_check=run_sanity_check,
         )
         results[slug] = res
 
@@ -1479,6 +2016,7 @@ def evaluate_stage2_model_on_cache(
     num_workers: int = 0,
     device: Optional[torch.device] = None,
     use_amp: Optional[bool] = None,
+    preloaded_payloads: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Đánh giá một mô hình (`LinearProbeHead` hoặc `FusionMLP`) ở chế độ `.eval()` (tắt 100% Dropout
@@ -1508,6 +2046,7 @@ def evaluate_stage2_model_on_cache(
         jpeg_quality=jpeg_quality,
         eval_batch_size=eval_batch_size,
         num_workers=num_workers,
+        preloaded_payloads=preloaded_payloads,
     )
 
     criterion = nn.BCEWithLogitsLoss()
@@ -1729,6 +2268,7 @@ def run_full_evaluation(
     spectral_ckpt_path: Optional[Union[str, Path]] = DEFAULT_SPECTRAL_CKPT,
     fusion_ckpt_path: Optional[Union[str, Path]] = DEFAULT_FUSION_CKPT,
     dropout_ckpt_path: Optional[Union[str, Path]] = DEFAULT_DROPOUT_CKPT,
+    gated_ckpt_path: Optional[Union[str, Path]] = None,
     ablation_root_dir: Optional[Union[str, Path]] = DEFAULT_STAGE2_ABLATION_DIR,
     jpeg_qualities: Sequence[int] = DEFAULT_JPEG_QUALITIES,
     eval_batch_size: int = 256,
@@ -1851,6 +2391,75 @@ def run_full_evaluation(
     else:
         missing_models.append("fusion_branch_dropout")
 
+    if gated_ckpt_path is not None and Path(gated_ckpt_path).is_file():
+        ckpt_raw = torch.load(gated_ckpt_path, map_location=device, weights_only=False)
+        cfg = ckpt_raw.get("config", {})
+        m_cfg = cfg.get("model_config", cfg) or {}
+        branches = tuple(m_cfg.get("active_branches", cfg.get("active_branches", BRANCH_ORDER)))
+
+        def _build_loaded_gated_model() -> FusionMLP:
+            gm = FusionMLP(
+                active_branches=branches,
+                hidden_dims=tuple(m_cfg.get("hidden_dims", (512, 128))),
+                hidden_dropouts=tuple(m_cfg.get("hidden_dropouts", (0.3, 0.2))),
+                branch_dropout_p=float(m_cfg.get("branch_dropout_p", 0.10)),
+                spatial_dropout_p=m_cfg.get("spatial_dropout_p", 0.25),
+                min_active_branches=int(m_cfg.get("min_active_branches", 2)),
+                balance_branch_energy=bool(m_cfg.get("balance_branch_energy", True)),
+                energy_reference_dim=float(m_cfg.get("energy_reference_dim", 512.0)),
+                use_adaptive_gating=bool(m_cfg.get("use_adaptive_gating", True)),
+                gate_hidden_dim=int(m_cfg.get("gate_hidden_dim", 64)),
+                gate_dropout=float(m_cfg.get("gate_dropout", 0.2)),
+            ).to(device)
+            gm.load_state_dict(ckpt_raw["model_state_dict"], strict=True)
+            return gm
+
+        # 1. Chế độ mặc định An toàn OOD (`tau = 0.0`, giữ nguyên `temperature = T*`)
+        gated_safe_model = _build_loaded_gated_model()
+        cal_state = gated_safe_model.get_posthoc_calibration()
+        t_opt = float(cal_state.get("temperature", 1.0))
+        bench_shift = float(cal_state.get("benchmark_logit_shift", 0.0))
+        if abs(bench_shift) < 1e-12 and abs(float(cal_state.get("logit_shift", 0.0))) > 1e-12:
+            # Tương thích ngược với checkpoint v1 cũ (nơi tau* từng gắn vào logit_shift)
+            bench_shift = float(cal_state["logit_shift"])
+        gated_safe_model.set_posthoc_calibration(
+            logit_shift=0.0,
+            temperature=t_opt,
+            benchmark_logit_shift=bench_shift,
+        )
+        evaluated_specs.append(
+            {
+                "model_key": "fusion_gated_safe",
+                "model_category": "fusion_mlp_gated_safe_tau0_tscaled",
+                "head_type": "mlp",
+                "model": gated_safe_model,
+                "active_branches": branches,
+                "ckpt_meta": ckpt_raw,
+                "checkpoint_path": str(Path(gated_ckpt_path)),
+                "include_in_jpeg": True,
+            }
+        )
+
+        # 2. Chế độ hiệu chuẩn Benchmark Defactify (`tau*` theo Val Real FPR=2%, giữ nguyên `T*`)
+        gated_cal_model = _build_loaded_gated_model()
+        gated_cal_model.set_posthoc_calibration(
+            logit_shift=bench_shift,
+            temperature=t_opt,
+            benchmark_logit_shift=bench_shift,
+        )
+        evaluated_specs.append(
+            {
+                "model_key": "fusion_gated_calibrated",
+                "model_category": "fusion_mlp_gated_benchmark_calibrated",
+                "head_type": "mlp",
+                "model": gated_cal_model,
+                "active_branches": branches,
+                "ckpt_meta": ckpt_raw,
+                "checkpoint_path": str(Path(gated_ckpt_path)),
+                "include_in_jpeg": True,
+            }
+        )
+
     abl_root = Path(ablation_root_dir) if ablation_root_dir is not None else None
     for combo in ALL_ABLATION_COMBINATIONS:
         slug = get_ablation_combo_slug(combo)
@@ -1893,10 +2502,18 @@ def run_full_evaluation(
     if missing_models:
         print(f"[!] Cảnh báo: Hiện thiếu {len(missing_models)} mô hình chưa đánh giá: {missing_models}")
 
-    # 1. Đánh giá trên Clean Test
+    # 1. Đánh giá trên Clean Test (Nạp trước bộ cache Clean 1 lần duy nhất lên RAM cho mọi mô hình)
     clean_results: Dict[str, Any] = {}
     per_generator_summary: Dict[str, Any] = {}
     ablation_csv_rows: List[Dict[str, Any]] = []
+
+    required_clean_branches = sorted({br for s in evaluated_specs for br in s["active_branches"]})
+    clean_preloaded_payloads, _ = load_aligned_branch_caches(
+        cache_dir=cache_dir,
+        branches=required_clean_branches,
+        split="test",
+        jpeg_quality=None,
+    )
 
     print("\n" + "=" * 88)
     print(f"ĐÁNH GIÁ TRÊN TẬP CLEAN TEST ({len(evaluated_specs)}/{len(expected_model_keys)} MÔ HÌNH)")
@@ -1920,6 +2537,7 @@ def run_full_evaluation(
             num_workers=num_workers,
             device=device,
             use_amp=use_amp,
+            preloaded_payloads=clean_preloaded_payloads,
         )
         clean_results[m_key] = {
             "model_category": spec["model_category"],
@@ -2020,12 +2638,7 @@ def run_full_evaluation(
         should_run_jpeg = False
 
     if should_run_jpeg:
-        clean_ref_payloads, _ = load_aligned_branch_caches(
-            cache_dir=cache_dir,
-            branches=required_jpeg_branches,
-            split="test",
-            jpeg_quality=None,
-        )
+        clean_ref_payloads = {br: clean_preloaded_payloads[br] for br in required_jpeg_branches}
 
         jpeg_report = {
             "qualities_requested": requested_qs,
@@ -2077,6 +2690,7 @@ def run_full_evaluation(
                     num_workers=num_workers,
                     device=device,
                     use_amp=use_amp,
+                    preloaded_payloads=jpeg_payloads,
                 )
                 clean_ref = clean_results[m_key]["test_clean"]
                 degradation = {
@@ -2853,6 +3467,28 @@ def run_unit_tests() -> None:
             "  -> Đủ 12/12 mô hình trên cả Clean & JPEG (90,70,50,30) + Khóa strict checkpoint/JPEG hash -> [PASS]"
         )
 
+        # Kiểm chứng bổ sung cho Adaptive Gated Fusion + Anti-Gate-Collapse + Dual-Mode Val Calibration
+        gated_res = train_gated_fusion_experiment(
+            cache_dir=cache_dir,
+            gated_dir=env["stage2_dir"] / "gated_fusion",
+            epochs=4,
+            patience=4,
+            batch_size=32,
+            seed=42,
+            device=test_device,
+        )
+        gated_ckpt_fp = env["stage2_dir"] / "gated_fusion" / "best_fusion_gated.pth"
+        assert gated_ckpt_fp.is_file()
+        assert (env["stage2_dir"] / "gated_fusion" / "calibration_report.json").is_file()
+        cal_rep = gated_res["calibration_report"]
+        assert cal_rep is not None
+        assert cal_rep["zero_test_leakage_verified"] is True
+        assert 0.5 <= float(cal_rep["temperature_nll_val"]) <= 20.0
+        cal_buf = gated_res["model"].get_posthoc_calibration()
+        assert abs(cal_buf["logit_shift"] - 0.0) < 1e-6, "Chế độ mặc định phải là An toàn OOD (logit_shift=0.0)!"
+        assert abs(cal_buf["temperature"] - float(cal_rep["temperature_nll_val"])) < 1e-4
+        assert abs(cal_buf["benchmark_logit_shift"] - float(cal_rep["estimated_logit_shift_tau"])) < 1e-4
+
         # ------------------------------------------------------------------
         # TEST 8: End-to-End Integration Smoke Test với ảnh thật (Clean + JPEG Q=70)
         # ------------------------------------------------------------------
@@ -2952,11 +3588,13 @@ def parse_args() -> argparse.Namespace:
         "--mode",
         type=str,
         default="all",
-        choices=["probe", "fusion", "ablation", "dropout", "eval", "custom", "all"],
+        choices=["probe", "fusion", "ablation", "dropout", "gated", "eval", "custom", "all"],
         help=(
             "Chế độ thực thi: 'probe' (train best_semantic.pth), 'fusion' (train best_fusion.pth p=0.0), "
-            "'ablation' (train 7 tổ hợp), 'dropout' (train 3 nhánh p=0.15), 'eval' (chấm Clean + JPEG Test), "
-            "'custom' (tùy chọn --branches & --head), hoặc 'all' (chạy trọn gói Stage 2)."
+            "'ablation' (train 7 tổ hợp), 'dropout' (train 3 nhánh p=0.15), "
+            "'gated' (train Adaptive Gated Fusion + Energy Balance + AuxNoSpatial + Val Calibration), "
+            "'eval' (chấm Clean + JPEG Test), 'custom' (tùy chọn --branches & --head), "
+            "hoặc 'all' (chạy trọn gói Stage 2)."
         ),
     )
     parser.add_argument(
@@ -3016,7 +3654,49 @@ def parse_args() -> argparse.Namespace:
         "--branch-dropout",
         type=float,
         default=0.15,
-        help="Xác suất Branch Dropout cho thí nghiệm --mode dropout (mặc định: 0.15).",
+        help="Xác suất Branch Dropout cho thí nghiệm --mode dropout (mặc định: 0.15; ở --mode gated là 0.10 cho nhánh phụ).",
+    )
+    parser.add_argument(
+        "--spatial-dropout",
+        type=float,
+        default=0.25,
+        help="Xác suất rơi riêng cho nhánh Spatial ở chế độ --mode gated (mặc định: 0.25).",
+    )
+    parser.add_argument(
+        "--aux-no-spatial-weight",
+        type=float,
+        default=0.10,
+        help="Trọng số hàm mất mát phụ trợ khi tắt nhánh Spatial ở --mode gated (mặc định: 0.10).",
+    )
+    parser.add_argument(
+        "--gate-mean-balance-weight",
+        type=float,
+        default=0.05,
+        help="Trọng số phạt Batch-Mean Gate Balance chống Gate Collapse ở --mode gated (mặc định: 0.05).",
+    )
+    parser.add_argument(
+        "--gate-reg-weight",
+        type=float,
+        default=0.005,
+        help="Trọng số co nhẹ theo từng mẫu cho Adaptive Gate ở --mode gated (mặc định: 0.005).",
+    )
+    parser.add_argument(
+        "--gate-floor",
+        type=float,
+        default=None,
+        help="Sàn phạt 1 chiều One-Sided Gate Floor (VD: 0.35): chỉ phạt khi mean_batch(g) < gate_floor thay vì kéo 2 chiều về 1.0.",
+    )
+    parser.add_argument(
+        "--target-val-fpr",
+        type=float,
+        default=0.02,
+        help="Tỷ lệ FPR mục tiêu trên tập Validation Real khi ước lượng tau* cho chế độ Benchmark ở --mode gated (mặc định: 0.02 = 2%).",
+    )
+    parser.add_argument(
+        "--label-smoothing",
+        type=float,
+        default=0.0,
+        help="Hệ số làm mượt nhãn tùy chọn (mặc định: 0.0).",
     )
     parser.add_argument(
         "--jpeg-qualities",
@@ -3038,6 +3718,11 @@ def parse_args() -> argparse.Namespace:
         "--allow-missing-jpeg",
         action="store_true",
         help="Cho phép --mode eval bỏ qua JPEG nếu chưa trích xuất `*_test_jpeg*.pt`.",
+    )
+    parser.add_argument(
+        "--skip-existing-semantic",
+        action="store_true",
+        help="Bỏ qua huấn luyện lại `semantic_probe` & các tổ hợp ablation đã tồn tại checkpoint sẵn (VD: copy từ checkpoints/).",
     )
     parser.add_argument("--run-tests", action="store_true", help="Chạy bộ kiểm thử 8 cổng rồi thoát.")
     return parser.parse_args()
@@ -3116,24 +3801,34 @@ def main() -> None:
         return
 
     if mode in ("probe", "all"):
-        train_semantic_probe(
-            cache_dir=cache_dir,
-            semantic_ckpt_path=semantic_ckpt,
-            stage2_probe_dir=stage2_dir / "semantic_probe",
-            lr=args.lr if mode == "probe" else None,
-            weight_decay=args.weight_decay,
-            epochs=args.epochs,
-            patience=args.patience,
-            batch_size=args.batch_size,
-            eval_batch_size=args.eval_batch_size,
-            num_workers=args.num_workers,
-            flip_prob=args.flip_prob,
-            seed=args.seed,
-            device=device,
-            use_amp=use_amp,
-            resume_from=args.resume if mode == "probe" else None,
-            run_sanity_check=args.sanity_check,
-        )
+        if (
+            mode == "all"
+            and args.skip_existing_semantic
+            and semantic_ckpt.is_file()
+            and (stage2_dir / "semantic_probe" / "best_semantic.pth").is_file()
+        ):
+            print(
+                f"\n---> [SKIP] Đã có sẵn `semantic_probe` tại '{semantic_ckpt}' (--skip-existing-semantic)."
+            )
+        else:
+            train_semantic_probe(
+                cache_dir=cache_dir,
+                semantic_ckpt_path=semantic_ckpt,
+                stage2_probe_dir=stage2_dir / "semantic_probe",
+                lr=args.lr if mode == "probe" else None,
+                weight_decay=args.weight_decay,
+                epochs=args.epochs,
+                patience=args.patience,
+                batch_size=args.batch_size,
+                eval_batch_size=args.eval_batch_size,
+                num_workers=args.num_workers,
+                flip_prob=args.flip_prob,
+                seed=args.seed,
+                device=device,
+                use_amp=use_amp,
+                resume_from=args.resume if mode == "probe" else None,
+                run_sanity_check=args.sanity_check,
+            )
 
     if mode in ("fusion", "all"):
         train_fusion_baseline(
@@ -3173,6 +3868,37 @@ def main() -> None:
             device=device,
             use_amp=use_amp,
             resume_from=args.resume if mode == "dropout" else None,
+            run_sanity_check=args.sanity_check,
+        )
+
+    if mode in ("gated", "all"):
+        gated_other_drop = 0.10 if args.branch_dropout == 0.15 else float(args.branch_dropout)
+        train_gated_fusion_experiment(
+            cache_dir=cache_dir,
+            gated_dir=stage2_dir / "gated_fusion",
+            branch_dropout_p=gated_other_drop,
+            spatial_dropout_p=float(args.spatial_dropout),
+            aux_no_spatial_weight=float(args.aux_no_spatial_weight),
+            gate_mean_balance_weight=float(args.gate_mean_balance_weight),
+            gate_reg_weight=float(args.gate_reg_weight),
+            gate_floor=float(args.gate_floor) if args.gate_floor is not None else None,
+            label_smoothing=float(args.label_smoothing),
+            posthoc_calibrate_on_val=True,
+            target_val_real_fpr=float(args.target_val_fpr),
+            lr=args.lr if mode == "gated" else None,
+            weight_decay=args.weight_decay,
+            warmup_epochs=args.warmup_epochs,
+            epochs=args.epochs,
+            patience=args.patience,
+            batch_size=args.batch_size,
+            eval_batch_size=args.eval_batch_size,
+            num_workers=args.num_workers,
+            flip_prob=args.flip_prob,
+            seed=args.seed,
+            device=device,
+            use_amp=use_amp,
+            resume_from=args.resume if mode == "gated" else None,
+            run_sanity_check=args.sanity_check,
         )
 
     if mode in ("ablation", "all"):
@@ -3191,6 +3917,8 @@ def main() -> None:
             seed=args.seed,
             device=device,
             use_amp=use_amp,
+            run_sanity_check=args.sanity_check,
+            skip_existing=bool(args.skip_existing_semantic),
         )
 
     if mode in ("eval", "all"):
@@ -3213,6 +3941,7 @@ def main() -> None:
                 spectral_ckpt_path=spectral_ckpt,
                 fusion_ckpt_path=stage2_dir / "fusion_baseline" / "best_fusion.pth",
                 dropout_ckpt_path=stage2_dir / "branch_dropout" / "best_fusion_dropout.pth",
+                gated_ckpt_path=stage2_dir / "gated_fusion" / "best_fusion_gated.pth",
                 ablation_root_dir=stage2_dir / "ablation",
                 jpeg_qualities=jpeg_qualities,
                 eval_batch_size=args.eval_batch_size,

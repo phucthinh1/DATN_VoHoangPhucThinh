@@ -22,9 +22,10 @@ Nhánh Tần số Phổ (Spectral Branch) — Residual Spectral CNN (Train from 
      giúp ổn định gradient tuyệt đối khi huấn luyện từ đầu (Train from scratch) 30 epochs qua `train_branch.py`.
 """
 
+import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -42,20 +43,108 @@ if str(CURRENT_DIR) not in sys.path:
 from base import BranchBase  # noqa: E402
 
 
-def _build_coord_grid(height: int, width: int) -> torch.Tensor:
+def _build_coord_grid(height: int, width: int, include_radius: bool = False) -> torch.Tensor:
     """
-    Tạo ma trận 2 kênh tọa độ không gian chuẩn hóa x, y thuộc đoạn [-1.0, 1.0].
-    - Kênh 0 (x): Trục ngang từ trái sang phải (-1.0 -> 1.0).
-    - Kênh 1 (y): Trục dọc từ trên xuống dưới (-1.0 -> 1.0).
-
-    Returns:
-        Tensor shape `(1, 2, height, width)`, kiểu `float32`.
+    Tạo ma trận kênh tọa độ không gian chuẩn hóa thuộc đoạn [-1.0, 1.0]:
+    - `include_radius=False` (Baseline Stage A): 2 kênh `[x, y]` -> shape `(1, 2, height, width)`.
+    - `include_radius=True`  (Nâng cấp Forensics): 3 kênh `[x, y, r_norm]` với
+      `r_norm = 2 * sqrt(x^2 + y^2) / sqrt(2) - 1` biểu diễn bán kính tần số (tâm -1.0 -> góc Nyquist +1.0)
+      -> shape `(1, 3, height, width)`.
     """
     y_coords = torch.linspace(-1.0, 1.0, steps=height, dtype=torch.float32)
     x_coords = torch.linspace(-1.0, 1.0, steps=width, dtype=torch.float32)
     grid_y, grid_x = torch.meshgrid(y_coords, x_coords, indexing="ij")
-    grid = torch.stack([grid_x, grid_y], dim=0).unsqueeze(0)  # Shape (1, 2, H, W)
+    channels = [grid_x, grid_y]
+    if include_radius:
+        r_norm = (2.0 / math.sqrt(2.0)) * torch.sqrt(grid_x * grid_x + grid_y * grid_y) - 1.0
+        channels.append(r_norm)
+    grid = torch.stack(channels, dim=0).unsqueeze(0)  # Shape (1, 2 or 3, H, W)
     return grid
+
+
+def _build_radial_bins(height: int, width: int, num_bins: int = 64) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Tiền tính chỉ số vòng tròn đồng tâm bán kính r cho bản đồ phổ đã fftshift kích thước (H, W).
+    Tâm DC nằm tại `(height // 2, width // 2)`, rìa góc xa nhất ứng với bin `num_bins - 1`.
+    Returns:
+        (bin_idx: LongTensor shape (H*W,), bin_counts: FloatTensor shape (num_bins,))
+    """
+    cy = float(height // 2)
+    cx = float(width // 2)
+    yy = torch.arange(height, dtype=torch.float32) - cy
+    xx = torch.arange(width, dtype=torch.float32) - cx
+    gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+    dist = torch.sqrt(gx * gx + gy * gy)
+    max_r = max(float(dist.max().item()), 1e-6)
+    bin_idx = torch.clamp((dist / max_r * float(num_bins)).long(), 0, num_bins - 1).reshape(-1)
+    bin_counts = torch.bincount(bin_idx, minlength=num_bins).to(dtype=torch.float32).clamp_min_(1.0)
+    return bin_idx, bin_counts
+
+
+class RadialSpectrumHead(nn.Module):
+    """
+    Nhánh phụ Azimuthal 1D Radial Spectrum (Durall et al., CVPR 2020 / Frank et al., ICML 2020):
+    - Tính trung bình năng lượng theo `num_bins` vòng tròn đồng tâm bán kính r trên từng kênh phổ đầu vào
+      (bất biến góc xoay, trích xuất trực tiếp đường cong suy giảm năng lượng 1/f^alpha & đỉnh tần số Nyquist).
+    - Đẩy tensor 1D `(B, in_channels, num_bins)` qua mạng Conv1d nhẹ + Dual Pooling (GAP || GMP) -> `(B, 128)`.
+    """
+
+    out_dim: int = 128
+
+    def __init__(self, in_channels: int = 4, num_bins: int = 64) -> None:
+        super().__init__()
+        if in_channels < 1:
+            raise ValueError(f"in_channels phải >= 1, nhận được: {in_channels}")
+        if num_bins < 8:
+            raise ValueError(f"num_bins phải >= 8, nhận được: {num_bins}")
+        self.in_channels = int(in_channels)
+        self.num_bins = int(num_bins)
+        self._cached_hw: Tuple[int, int] = (224, 224)
+
+        init_idx, init_counts = _build_radial_bins(224, 224, self.num_bins)
+        self.register_buffer("_radial_bin_idx", init_idx, persistent=False)
+        self.register_buffer("_radial_bin_counts", init_counts, persistent=False)
+
+        self.conv_net = nn.Sequential(
+            nn.Conv1d(self.in_channels, 32, kernel_size=5, stride=1, padding=2, bias=False),
+            nn.BatchNorm1d(32),
+            nn.GELU(),
+            nn.Conv1d(32, 64, kernel_size=5, stride=2, padding=2, bias=False),
+            nn.BatchNorm1d(64),
+            nn.GELU(),
+            nn.Conv1d(64, 64, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm1d(64),
+            nn.GELU(),
+        )
+        self.avgpool = nn.AdaptiveAvgPool1d(1)
+        self.maxpool = nn.AdaptiveMaxPool1d(1)
+
+    def _compute_azimuthal_profile(self, x: torch.Tensor) -> torch.Tensor:
+        batch_size, channels, height, width = x.shape
+        if (height, width) == self._cached_hw:
+            if self._radial_bin_idx.device != x.device:
+                self._radial_bin_idx = self._radial_bin_idx.to(device=x.device)
+                self._radial_bin_counts = self._radial_bin_counts.to(device=x.device)
+            bin_idx = self._radial_bin_idx
+            bin_counts = self._radial_bin_counts
+        else:
+            bin_idx, bin_counts = _build_radial_bins(height, width, self.num_bins)
+            bin_idx = bin_idx.to(device=x.device)
+            bin_counts = bin_counts.to(device=x.device)
+
+        # Tính tổng/trung bình trên float32 để tuyệt đối an toàn số học dưới AMP fp16/bf16
+        x_flat = x.float().reshape(batch_size, channels, height * width)
+        radial_sum = torch.zeros((batch_size, channels, self.num_bins), device=x.device, dtype=torch.float32)
+        radial_sum.scatter_add_(2, bin_idx.view(1, 1, -1).expand(batch_size, channels, -1), x_flat)
+        profile = radial_sum / bin_counts.view(1, 1, -1)
+        return profile.to(dtype=x.dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        profile = self._compute_azimuthal_profile(x)  # (B, C_in, num_bins)
+        h = self.conv_net(profile)                    # (B, 64, num_bins // 4)
+        gap = self.avgpool(h).flatten(start_dim=1)    # (B, 64)
+        gmp = self.maxpool(h).flatten(start_dim=1)    # (B, 64)
+        return torch.cat([gap, gmp], dim=1)           # (B, 128)
 
 
 class SpectralBasicBlock(nn.Module):
@@ -146,27 +235,46 @@ class SpectralBranch(BranchBase):
     feature_dim: int = 256
     always_frozen_backbone: bool = False
 
-    def __init__(self, dropout: float = 0.3) -> None:
+    def __init__(
+        self,
+        dropout: float = 0.3,
+        in_channels: int = 1,
+        use_radius_coord: bool = False,
+        use_radial_head: bool = False,
+        num_radial_bins: int = 64,
+    ) -> None:
         """
         Khởi tạo nhánh Tần số Phổ SpectralBranch.
 
         Args:
             dropout: Tỷ lệ Dropout của tầng phân loại Classifier Head (mặc định 0.3 theo Bảng 1).
-                     Tương thích với lời gọi `SpectralBranch(dropout=dropout)` trong `train_branch.py`.
+            in_channels: Số kênh phổ đầu vào (1 cho Stage A Luma raw/residual; 4 cho `ycbcr_residual`).
+            use_radius_coord: Bổ sung kênh tọa độ bán kính r = sqrt(x^2 + y^2) vào CoordConv (mặc định False cho Stage A).
+            use_radial_head: Kích hoạt nhánh phụ Azimuthal 1D Radial Spectrum (mặc định False cho Stage A).
+            num_radial_bins: Số vòng tròn đồng tâm cho RadialSpectrumHead (mặc định 64).
         """
         super().__init__()
 
         if not (0.0 <= float(dropout) < 1.0):
             raise ValueError(f"dropout phải nằm trong [0.0, 1.0), nhận được: {dropout}")
+        if isinstance(in_channels, bool) or not isinstance(in_channels, int) or in_channels < 1:
+            raise ValueError(f"in_channels phải là số nguyên >= 1, nhận được: {in_channels}")
+
+        self.in_channels: int = int(in_channels)
+        self.use_radius_coord: bool = bool(use_radius_coord)
+        self.use_radial_head: bool = bool(use_radial_head)
+        self.num_radial_bins: int = int(num_radial_bins)
+        self.coord_channels: int = 3 if self.use_radius_coord else 2
 
         # 1. Đăng ký buffer lưới tọa độ 224x224 cố định (persistent=False để không lưu vào state_dict checkpoint)
-        initial_grid = _build_coord_grid(224, 224)
+        initial_grid = _build_coord_grid(224, 224, include_radius=self.use_radius_coord)
         self.register_buffer("_coord_grid", initial_grid, persistent=False)
 
         # 2. Tầng Stem bảo toàn độ phân giải (Resolution-Preserving Stem)
-        # Nhận 3 kênh (1 kênh phổ + 2 kênh CoordConv), giữ nguyên 224x224 (stride=1, không MaxPool)
+        # Nhận (in_channels + coord_channels) kênh, giữ nguyên 224x224 (stride=1, không MaxPool)
+        stem_in_ch = self.in_channels + self.coord_channels
         self.stem = nn.Sequential(
-            nn.Conv2d(3, 32, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.Conv2d(stem_in_ch, 32, kernel_size=3, stride=1, padding=1, bias=False),
             nn.BatchNorm2d(32),
             nn.ReLU(inplace=True),
         )
@@ -196,13 +304,22 @@ class SpectralBranch(BranchBase):
             SpectralBasicBlock(in_channels=256, out_channels=256, stride=1),
         )
 
-        # 4. Gom Đặc Trưng Kép (Dual Spectral Pooling: GAP || GMP)
+        # 4. Gom Đặc Trưng Kép (Dual Spectral Pooling: GAP || GMP) + Nhánh phụ Azimuthal Radial (nếu bật)
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         self.maxpool = nn.AdaptiveMaxPool2d((1, 1))
+        if self.use_radial_head:
+            self.radial_head: Optional[RadialSpectrumHead] = RadialSpectrumHead(
+                in_channels=self.in_channels,
+                num_bins=self.num_radial_bins,
+            )
+            proj_in_dim = 512 + RadialSpectrumHead.out_dim
+        else:
+            self.radial_head = None
+            proj_in_dim = 512
 
-        # 5. Tầng Chiếu Tuyến tính (Projection Layer: 512 -> 256)
+        # 5. Tầng Chiếu Tuyến tính (Projection Layer: 512 hoặc 640 -> 256)
         self.projection = nn.Sequential(
-            nn.Linear(512, self.feature_dim),
+            nn.Linear(proj_in_dim, self.feature_dim),
             nn.LayerNorm(self.feature_dim),
             nn.GELU(),
         )
@@ -216,11 +333,66 @@ class SpectralBranch(BranchBase):
         # 7. Khởi tạo trọng số Kaiming Normal + Zero-Init Residual bn2.weight = 0.0
         self._init_weights()
 
+    @classmethod
+    def infer_arch_from_checkpoint(cls, ckpt: Mapping[str, Any]) -> Dict[str, Any]:
+        """
+        Tự động suy luận cấu hình kiến trúc & tiền xử lý FFT từ checkpoint `best_spectral.pth`,
+        bảo đảm tương thích 100% giữa Stage A cũ (1 kênh, không Radial) và Stage B/C mới (4 kênh + Hann + Radial).
+        """
+        cfg = ckpt.get("config", {}) or {}
+        sd = ckpt.get("model_state_dict", {}) or {}
+
+        has_radial_keys = any(str(k).startswith("radial_head.") for k in sd.keys())
+        use_radial_head = bool(cfg.get("spectral_use_radial_head", has_radial_keys))
+        use_radius_coord = bool(cfg.get("spectral_use_radius_coord", False))
+        fft_mode = str(cfg.get("fft_mode", "raw"))
+        fft_use_hann = bool(cfg.get("fft_use_hann", False))
+        fft_remove_dc = bool(cfg.get("fft_remove_dc", True))
+        num_radial_bins = int(cfg.get("spectral_num_radial_bins", 64))
+        dropout = float(cfg.get("dropout", 0.3))
+
+        if "spectral_in_channels" in cfg and cfg["spectral_in_channels"] is not None:
+            in_channels = int(cfg["spectral_in_channels"])
+        elif fft_mode == "ycbcr_residual":
+            in_channels = 4
+        elif "stem.0.weight" in sd:
+            stem_in = int(sd["stem.0.weight"].shape[1])
+            coord_ch = 3 if use_radius_coord else 2
+            in_channels = max(1, stem_in - coord_ch)
+        else:
+            in_channels = 1
+
+        # Đối soát lần cuối với shape thật của stem.0.weight trong state_dict
+        if "stem.0.weight" in sd:
+            stem_in = int(sd["stem.0.weight"].shape[1])
+            expected_stem = in_channels + (3 if use_radius_coord else 2)
+            if stem_in != expected_stem:
+                if stem_in - in_channels == 3:
+                    use_radius_coord = True
+                elif stem_in - in_channels == 2:
+                    use_radius_coord = False
+                else:
+                    in_channels = max(1, stem_in - (3 if use_radius_coord else 2))
+
+        if in_channels == 4 and fft_mode == "raw":
+            fft_mode = "ycbcr_residual"
+
+        return {
+            "dropout": dropout,
+            "in_channels": in_channels,
+            "use_radius_coord": use_radius_coord,
+            "use_radial_head": use_radial_head,
+            "num_radial_bins": num_radial_bins,
+            "fft_mode": fft_mode,
+            "fft_use_hann": fft_use_hann,
+            "fft_remove_dc": fft_remove_dc,
+        }
+
     def _init_weights(self) -> None:############
         """
         Khởi tạo trọng số chuẩn SOTA cho mạng huấn luyện từ đầu (Train from scratch):
-        - Conv2d: Kaiming Normal (He init) với mode='fan_out', nonlinearity='relu'.
-        - BatchNorm2d: weight=1.0, bias=0.0.
+        - Conv2d / Conv1d: Kaiming Normal (He init) với mode='fan_out', nonlinearity='relu'.
+        - BatchNorm2d / BatchNorm1d: weight=1.0, bias=0.0.
         - Linear: Kaiming Normal với mode='fan_in', nonlinearity='linear' (bảo toàn phương sai chiều xuôi
           sigma_w = 1 / sqrt(fan_in), ngăn chặn bùng nổ logit tại tầng `classifier` `Linear(256, 1)`
           khi `fan_out = 1`), bias=0.0.
@@ -229,11 +401,11 @@ class SpectralBranch(BranchBase):
           Tất cả các BatchNorm2d khác (stem.bn, bn1, downsample.bn) giữ nguyên weight=1.0!
         """
         for m in self.modules():
-            if isinstance(m, nn.Conv2d):
+            if isinstance(m, (nn.Conv2d, nn.Conv1d)):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0.0)
-            elif isinstance(m, nn.BatchNorm2d):
+            elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d)):
                 nn.init.constant_(m.weight, 1.0)
                 nn.init.constant_(m.bias, 0.0)
             elif isinstance(m, nn.Linear):
@@ -286,29 +458,30 @@ class SpectralBranch(BranchBase):
         Trích xuất vector đặc trưng phổ tần số 256 chiều từ Tensor phổ 2D FFT.
 
         Args:
-            x: Tensor phổ 2D FFT 1 kênh, shape `(B, 1, H, W)` từ DataLoader.
+            x: Tensor phổ 2D FFT shape `(B, self.in_channels, H, W)` từ DataLoader.
 
         Returns:
             Tensor đặc trưng 2D shape `(B, 256)`, chuẩn hóa LayerNorm.
         """
-        if x.ndim != 4 or x.shape[1] != 1:
+        if x.ndim != 4 or int(x.shape[1]) != self.in_channels:
             raise ValueError(
-                f"SpectralBranch yêu cầu đầu vào 4D phổ 1 kênh kích thước (B, 1, H, W), "
-                f"nhận được shape: {tuple(x.shape)}"
+                f"SpectralBranch yêu cầu đầu vào 4D phổ {self.in_channels} kênh kích thước "
+                f"(B, {self.in_channels}, H, W), nhận được shape: {tuple(x.shape)}"
             )
 
         batch_size, _, height, width = x.shape
 
-        # 1. Bổ sung 2 kênh CoordConv: xử lý đúng device, dtype và kích thước động
-        ############
+        # 1. Bổ sung 2 (hoặc 3) kênh CoordConv: xử lý đúng device, dtype và kích thước động
         if height == self._coord_grid.shape[2] and width == self._coord_grid.shape[3]:
             if self._coord_grid.device != x.device or self._coord_grid.dtype != x.dtype:
                 self._coord_grid = self._coord_grid.to(device=x.device, dtype=x.dtype)
             coord = self._coord_grid.expand(batch_size, -1, -1, -1)
         else:
-            coord = _build_coord_grid(height, width).to(device=x.device, dtype=x.dtype).expand(batch_size, -1, -1, -1)
+            coord = _build_coord_grid(
+                height, width, include_radius=self.use_radius_coord
+            ).to(device=x.device, dtype=x.dtype).expand(batch_size, -1, -1, -1)
 
-        x_in = torch.cat([x, coord], dim=1)  # Shape (B, 3, H, W)
+        x_in = torch.cat([x, coord], dim=1)  # Shape (B, in_channels + coord_channels, H, W)
 
         # 2. Lan truyền qua Stem và 4 Residual Stages
         out = self.stem(x_in)       # (B, 32, 224, 224)
@@ -317,10 +490,14 @@ class SpectralBranch(BranchBase):
         out = self.stage3(out)      # (B, 256, 28, 28)
         out = self.stage4(out)      # (B, 256, 14, 14)
 
-        # 3. Dual Spectral Pooling (GAP || GMP)
+        # 3. Dual Spectral Pooling (GAP || GMP) + Nhánh phụ Azimuthal 1D Radial (nếu bật)
         gap = self.avgpool(out).flatten(start_dim=1)  # (B, 256)
         gmp = self.maxpool(out).flatten(start_dim=1)  # (B, 256)
-        pooled = torch.cat([gap, gmp], dim=1)         # (B, 512)
+        if self.radial_head is not None:
+            radial_feat = self.radial_head(x)         # (B, 128)
+            pooled = torch.cat([gap, gmp, radial_feat], dim=1)  # (B, 640)
+        else:
+            pooled = torch.cat([gap, gmp], dim=1)     # (B, 512)
 
         # 4. Tầng Chiếu Tuyến tính
         features = self.projection(pooled)            # (B, 256)

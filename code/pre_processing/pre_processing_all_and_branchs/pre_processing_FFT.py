@@ -3,7 +3,7 @@ import sys
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -25,8 +25,10 @@ except ImportError:
 # ==============================================================================
 # BỘ HẰNG SỐ CHUẨN CHO NHÁNH TẦN SỐ PHỔ (SPECTRAL / 2D FFT BRANCH)
 # ==============================================================================
-# Hệ số độ chói biểu kiến (Luma Y') theo khuyến nghị quốc tế ITU-R BT.601
+# Hệ số chuyển đổi RGB -> YCbCr chuẩn quốc tế ITU-R BT.601
 LUMA_WEIGHTS_BT601: Tuple[float, float, float] = (0.299, 0.587, 0.114)
+CB_WEIGHTS_BT601: Tuple[float, float, float] = (-0.168736, -0.331264, 0.500000)
+CR_WEIGHTS_BT601: Tuple[float, float, float] = (0.500000, -0.418688, -0.081312)
 FFT_TARGET_SIZE: int = 224
 DEFAULT_STD_EPS: float = 1e-6
 
@@ -56,7 +58,7 @@ class FFTPreprocessor:
     - `remove_dc=True`: Khử thành phần trung bình `Y' - mean(Y')` trước cửa sổ / FFT.
     """
 
-    VALID_MODES = ("raw", "gaussian_residual")
+    VALID_MODES = ("raw", "gaussian_residual", "ycbcr_residual")
 
     def __init__(
         self,
@@ -69,16 +71,15 @@ class FFTPreprocessor:
         eps: float = DEFAULT_STD_EPS,
     ):
         """
-        Khởi tạo bộ tiền xử lý phổ 2D FFT chuẩn SOTA cho Baseline.
+        Khởi tạo bộ tiền xử lý phổ 2D FFT.
 
-        Cấu hình Baseline tối ưu độ chính xác cao nhất (Accuracy-Maximized Baseline):
-        - mode='raw': Giữ nguyên phổ toàn dải từ Luma gốc.
-        - use_hann=False: Không làm mờ mép viền để bảo toàn 100% diện tích ô crop.
-        - remove_dc=True (MẶC ĐỊNH MỚI CHO BASELINE): Triệt tiêu hoàn toàn thành phần DC (0 Hz)
-          tại tâm (112, 112) mang độ sáng trung bình của ảnh, ngăn chặn triệt để hiện tượng
-          học vẹt độ sáng (Shortcut Learning) giữa MS_COCO và AI, tối đa hóa độ chính xác
-          tổng quát hóa trên các generator chưa từng thấy (Unseen AI).
-        - normalize=True: Chuẩn hóa Instance Z-score (mean=0, std=1) làm nổi bật gai tần số AI.
+        Các chế độ hỗ trợ:
+        - `mode='raw'` (Baseline Stage A, 1 kênh): Phổ toàn dải từ Luma Y' -> shape `(1, H, W)`.
+        - `mode='gaussian_residual'` (1 kênh): Phổ phần dư thông cao `Y' - Gauss3x3(Y')` -> shape `(1, H, W)`.
+        - `mode='ycbcr_residual'` (Stage C / Forensics 4 kênh): Ghép 4 kênh phổ 2D FFT
+          `[FFT(Y' raw), FFT(Y' - Gauss3x3(Y')), FFT(Cb), FFT(Cr)]` -> shape `(4, H, W)`,
+          kết hợp cửa sổ Hann 2D (`use_hann=True`), khử DC (`remove_dc=True`) và chuẩn hóa
+          Instance Z-score độc lập từng kênh để bắt cả vết phổ độ chói, phần dư thông cao lẫn sắc độ VAE/JPEG.
         """
         if not HAS_TORCH:
             raise ImportError("Module này yêu cầu PyTorch. Hãy kích hoạt môi trường venv đã cài đặt PyTorch.")
@@ -122,8 +123,18 @@ class FFTPreprocessor:
         self._luma_weights: torch.Tensor = torch.tensor(
             LUMA_WEIGHTS_BT601, dtype=torch.float32, device="cpu"
         )
+        self._ycbcr_matrix: torch.Tensor = torch.tensor(
+            [LUMA_WEIGHTS_BT601, CB_WEIGHTS_BT601, CR_WEIGHTS_BT601],
+            dtype=torch.float32,
+            device="cpu",
+        ).T.contiguous()  # (3, 3): rgb @ matrix -> (H, W, 3) = (Y', Cb, Cr)
         self._gauss_kernel: torch.Tensor = self._build_gaussian_kernel_3x3(self.gaussian_sigma)
         self._hann_2d: torch.Tensor = self._build_hann_window_2d(self.image_size)
+
+    @property
+    def out_channels(self) -> int:
+        """Số kênh Tensor đầu ra: 4 với `ycbcr_residual`, 1 với `raw` / `gaussian_residual`."""
+        return 4 if self.mode == "ycbcr_residual" else 1
 
     @staticmethod
     def _build_gaussian_kernel_3x3(sigma: float = 1.0) -> torch.Tensor:
@@ -146,12 +157,8 @@ class FFTPreprocessor:
         w1d = torch.hann_window(size, periodic=False, dtype=torch.float32, device="cpu")
         return torch.outer(w1d, w1d).contiguous()
 
-    def _rgb_pil_to_luminance(self, img: Image.Image) -> torch.Tensor:
-        """
-        Kiểm tra nghiêm ngặt hệ màu 'RGB' & kích thước `(self.image_size, self.image_size)`,
-        sau đó chuyển sang ma trận Luma Y' (H, W) kiểu `torch.float32` trong đoạn [0.0, 1.0].
-        Tuyệt đối không Resize và không lượng tử hóa ngược về `uint8`.
-        """
+    def _rgb_pil_to_rgb_tensor(self, img: Image.Image) -> torch.Tensor:
+        """Kiểm tra nghiêm ngặt hệ màu 'RGB' & kích thước `(image_size, image_size)`, trả về `(H, W, 3)` float32 [0, 1]."""
         if not isinstance(img, Image.Image):
             raise TypeError(f"Đầu vào phải là PIL.Image.Image, nhận được: {type(img)}")
         if img.mode != "RGB":
@@ -165,20 +172,34 @@ class FFTPreprocessor:
                 f"FFTPreprocessor yêu cầu ảnh đầu vào đúng kích thước {expected_size} (không tự ý Resize), "
                 f"nhận được kích thước: {img.size}. Hãy truyền 'view_native' từ Bước 3."
             )
-
         arr = np.array(img, dtype=np.uint8, copy=True)  # (H, W, 3), writable
-        rgb = torch.from_numpy(arr).to(dtype=torch.float32).div_(255.0)
+        return torch.from_numpy(arr).to(dtype=torch.float32).div_(255.0)
+
+    def _rgb_pil_to_luminance(self, img: Image.Image) -> torch.Tensor:
+        """
+        Kiểm tra nghiêm ngặt hệ màu 'RGB' & kích thước `(self.image_size, self.image_size)`,
+        sau đó chuyển sang ma trận Luma Y' (H, W) kiểu `torch.float32` trong đoạn [0.0, 1.0].
+        Tuyệt đối không Resize và không lượng tử hóa ngược về `uint8`.
+        """
+        rgb = self._rgb_pil_to_rgb_tensor(img)
         # Tính tích vô hướng theo trục kênh màu cuối cùng: Y' = 0.299*R + 0.587*G + 0.114*B
         luma = torch.matmul(rgb, self._luma_weights)  # (H, W), float32
         return luma
 
-    def _extract_signal(self, luma: torch.Tensor) -> torch.Tensor:
+    def _rgb_pil_to_ycbcr(self, img: Image.Image) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Chuyển RGB [0, 1] sang 3 mặt phẳng (Y', Cb, Cr) chuẩn BT.601, mỗi mặt phẳng shape `(H, W)` float32."""
+        rgb = self._rgb_pil_to_rgb_tensor(img)
+        ycbcr = torch.matmul(rgb, self._ycbcr_matrix)  # (H, W, 3)
+        return ycbcr[..., 0], ycbcr[..., 1], ycbcr[..., 2]
+
+    def _extract_signal(self, plane: torch.Tensor, apply_gaussian_residual: Optional[bool] = None) -> torch.Tensor:
         """
         Trích xuất tín hiệu không gian 2D trước khi đưa vào FFT2 theo cấu hình `mode`, `remove_dc`, `use_hann`.
         """
-        signal = luma.to(dtype=torch.float32)
+        signal = plane.to(dtype=torch.float32)
+        use_res = (self.mode == "gaussian_residual") if apply_gaussian_residual is None else bool(apply_gaussian_residual)
 
-        if self.mode == "gaussian_residual":
+        if use_res:
             # Đệm gương 1 pixel (trái, phải, trên, dưới) trên tensor [1, 1, H, W] để tránh viền đen giả ở biên
             x4d = signal.view(1, 1, self.image_size, self.image_size)
             padded = F.pad(x4d, (1, 1, 1, 1), mode="reflect")
@@ -195,6 +216,13 @@ class FFTPreprocessor:
             signal = signal - signal.mean()
 
         return signal.to(dtype=torch.float32)
+
+    def _plane_to_spectrum(self, plane: torch.Tensor, apply_gaussian_residual: bool = False) -> torch.Tensor:
+        """Biến đổi 1 mặt phẳng không gian `(H, W)` sang Tensor phổ 2D FFT `(1, H, W)` an toàn tuyệt đối."""
+        if self.normalize and float(plane.std(unbiased=False).item()) < self.eps:
+            return torch.zeros((1, self.image_size, self.image_size), dtype=torch.float32, device="cpu")
+        signal = self._extract_signal(plane, apply_gaussian_residual=apply_gaussian_residual)
+        return self._compute_log_spectrum(signal)
 
     def _compute_log_spectrum(self, signal: torch.Tensor) -> torch.Tensor:
         """
@@ -257,6 +285,14 @@ class FFTPreprocessor:
 
         # Khóa tắt autocast trên CPU nếu bên ngoài vô tình bọc `torch.autocast` (bảo vệ F.conv2d & fft2 giữ float32)
         with torch.amp.autocast(device_type="cpu", enabled=False):
+            if self.mode == "ycbcr_residual":
+                y_plane, cb_plane, cr_plane = self._rgb_pil_to_ycbcr(img)
+                ch_y_raw = self._plane_to_spectrum(y_plane, apply_gaussian_residual=False)
+                ch_y_res = self._plane_to_spectrum(y_plane, apply_gaussian_residual=True)
+                ch_cb = self._plane_to_spectrum(cb_plane, apply_gaussian_residual=False)
+                ch_cr = self._plane_to_spectrum(cr_plane, apply_gaussian_residual=False)
+                return torch.cat([ch_y_raw, ch_y_res, ch_cb, ch_cr], dim=0).contiguous()
+
             luma = self._rgb_pil_to_luminance(img)
 
             # Chốt chặn 0 (ngay trên ảnh Luma gốc trước cả cửa sổ Hann):

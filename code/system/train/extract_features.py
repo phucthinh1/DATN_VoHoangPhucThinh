@@ -330,9 +330,19 @@ def build_preprocess_config(
     fixed_jpeg_quality: Optional[int],
     use_amp: bool,
     amp_dtype: torch.dtype,
+    spectral_arch: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Tạo từ điển `preprocess_config` chuẩn cho 1 nhánh ở chế độ trích xuất."""
     cfg = copy.deepcopy(BRANCH_PREPROCESS_CONFIG[branch])
+    if branch == "spectral" and spectral_arch:
+        cfg["fft_mode"] = str(spectral_arch.get("fft_mode", cfg["fft_mode"]))
+        cfg["use_hann"] = bool(spectral_arch.get("fft_use_hann", cfg["use_hann"]))
+        cfg["remove_dc"] = bool(spectral_arch.get("fft_remove_dc", cfg["remove_dc"]))
+        if int(spectral_arch.get("in_channels", 1)) != 1 or bool(spectral_arch.get("use_radial_head", False)):
+            cfg["in_channels"] = int(spectral_arch.get("in_channels", 1))
+            cfg["use_radius_coord"] = bool(spectral_arch.get("use_radius_coord", False))
+            cfg["use_radial_head"] = bool(spectral_arch.get("use_radial_head", False))
+            cfg["num_radial_bins"] = int(spectral_arch.get("num_radial_bins", 64))
     cfg.update(
         {
             "mode": "extract",
@@ -440,11 +450,15 @@ def resolve_expected_checkpoint_info(
     if br in ("spatial", "spectral"):
         ckpt_path = Path(spatial_ckpt if br == "spatial" else spectral_ckpt)
         if ckpt_path.is_file():
-            return {
+            info: Dict[str, Any] = {
                 "source": "checkpoint",
                 "checkpoint_path": str(ckpt_path.resolve()).replace("\\", "/"),
                 "checkpoint_sha256": _compute_file_sha256(ckpt_path),
             }
+            if br == "spectral":
+                meta_cpu = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                info["spectral_arch"] = SpectralBranch.infer_arch_from_checkpoint(meta_cpu)
+            return info
         if allow_untrained:
             return {
                 "source": "untrained_fallback",
@@ -459,10 +473,14 @@ def resolve_expected_checkpoint_info(
     return _get_open_clip_runtime_meta(clip_model_name, resolved_clip)
 
 
-def _verify_dataset_preprocess_alignment(dataset: Any, active_branches: Sequence[str]) -> None:
+def _verify_dataset_preprocess_alignment(
+    dataset: Any,
+    active_branches: Sequence[str],
+    spectral_arch: Optional[Mapping[str, Any]] = None,
+) -> None:
     """
     Đối chiếu trực tiếp cấu hình tiền xử lý thực tế trong `DefactifyDataset`
-    với hằng số mô tả `BRANCH_PREPROCESS_CONFIG` để không bao giờ lệch ngầm.
+    với hằng số mô tả `BRANCH_PREPROCESS_CONFIG` (có tính đến cấu hình Spectral của checkpoint) để không bao giờ lệch ngầm.
     """
     crop_size = getattr(dataset, "crop_size", None)
     if crop_size != 224:
@@ -485,7 +503,11 @@ def _verify_dataset_preprocess_alignment(dataset: Any, active_branches: Sequence
             )
     if "spectral" in active_branches and getattr(dataset, "spectral_proc", None) is not None:
         fft_proc = dataset.spectral_proc
-        exp_fft = BRANCH_PREPROCESS_CONFIG["spectral"]
+        exp_fft = dict(BRANCH_PREPROCESS_CONFIG["spectral"])
+        if spectral_arch:
+            exp_fft["fft_mode"] = str(spectral_arch.get("fft_mode", exp_fft["fft_mode"]))
+            exp_fft["use_hann"] = bool(spectral_arch.get("fft_use_hann", exp_fft["use_hann"]))
+            exp_fft["remove_dc"] = bool(spectral_arch.get("fft_remove_dc", exp_fft["remove_dc"]))
         if (
             getattr(fft_proc, "mode", None) != exp_fft["fft_mode"]
             or bool(getattr(fft_proc, "use_hann", True)) != bool(exp_fft["use_hann"])
@@ -566,10 +588,16 @@ def load_branch_extractor(
 
     elif branch_norm == "spectral":
         ckpt_path = Path(spectral_ckpt)
-        model = SpectralBranch(
-            dropout=0.3,
-        )
         if ckpt_path.is_file():
+            raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            spec_arch = SpectralBranch.infer_arch_from_checkpoint(raw_ckpt)
+            model = SpectralBranch(
+                dropout=spec_arch["dropout"],
+                in_channels=spec_arch["in_channels"],
+                use_radius_coord=spec_arch["use_radius_coord"],
+                use_radial_head=spec_arch["use_radial_head"],
+                num_radial_bins=spec_arch["num_radial_bins"],
+            )
             meta = load_checkpoint(
                 filepath=ckpt_path,
                 model=model,
@@ -587,8 +615,10 @@ def load_branch_extractor(
                 "epoch": int(meta.get("epoch", 0)),
                 "val_metrics": copy.deepcopy(meta.get("metrics", meta.get("best_metrics", {}))),
                 "best_metrics": copy.deepcopy(meta.get("best_metrics", {})),
+                "spectral_arch": spec_arch,
             }
         elif allow_untrained:
+            model = SpectralBranch(dropout=0.3)
             checkpoint_info = {
                 "source": "untrained_fallback",
                 "checkpoint_path": str(ckpt_path),
@@ -660,6 +690,7 @@ def _run_single_view_pass(
     amp_dtype: torch.dtype,
     force_flip: bool,
     fixed_jpeg_quality: Optional[int] = None,
+    spectral_arch: Optional[Mapping[str, Any]] = None,
     max_batches: Optional[int] = None,
     log_interval: int = 50,
 ) -> Dict[str, Any]:
@@ -681,6 +712,12 @@ def _run_single_view_pass(
             f"[_run_single_view_pass] `max_batches` phải là số nguyên >= 1 hoặc None, nhận được: {max_batches!r}"
         )
 
+    fft_kwargs: Dict[str, Any] = {}
+    if spectral_arch:
+        fft_kwargs["fft_mode"] = str(spectral_arch.get("fft_mode", "raw"))
+        fft_kwargs["fft_use_hann"] = bool(spectral_arch.get("fft_use_hann", False))
+        fft_kwargs["fft_remove_dc"] = bool(spectral_arch.get("fft_remove_dc", True))
+
     pin_memory = device.type == "cuda"
     loader = build_extract_loader(
         split=split,
@@ -692,8 +729,9 @@ def _run_single_view_pass(
         force_flip=force_flip,
         active_branches=active_branches,
         fixed_jpeg_quality=fixed_jpeg_quality,
+        **fft_kwargs,
     )
-    _verify_dataset_preprocess_alignment(loader.dataset, active_branches)
+    _verify_dataset_preprocess_alignment(loader.dataset, active_branches, spectral_arch=spectral_arch)
 
     total_batches = len(loader)
     target_batches = min(total_batches, int(max_batches)) if max_batches is not None else total_batches
@@ -888,6 +926,8 @@ def extract_split_features(
     if include_flip is None:
         include_flip = split_norm == "train" and fixed_jpeg_quality is None
 
+    spectral_arch = (checkpoint_infos.get("spectral") or {}).get("spectral_arch")
+
     # Lượt 1: Ảnh gốc (force_flip = False)
     orig_pass = _run_single_view_pass(
         models=models,
@@ -901,6 +941,7 @@ def extract_split_features(
         amp_dtype=amp_dtype,
         force_flip=False,
         fixed_jpeg_quality=fixed_jpeg_quality,
+        spectral_arch=spectral_arch,
         max_batches=max_batches,
         log_interval=log_interval,
     )
@@ -920,6 +961,7 @@ def extract_split_features(
             amp_dtype=amp_dtype,
             force_flip=True,
             fixed_jpeg_quality=fixed_jpeg_quality,
+            spectral_arch=spectral_arch,
             max_batches=max_batches,
             log_interval=log_interval,
         )
@@ -972,6 +1014,7 @@ def extract_split_features(
             fixed_jpeg_quality=fixed_jpeg_quality,
             use_amp=bool(use_amp),
             amp_dtype=amp_dtype,
+            spectral_arch=spectral_arch if br == "spectral" else None,
         )
         ckpt_info_copy = copy.deepcopy(checkpoint_infos.get(br, {}))
         extraction_sig = build_extraction_signature(
@@ -1593,6 +1636,7 @@ def run_extraction_pipeline(
                 fixed_jpeg_quality=jq,
                 use_amp=resolved_amp,
                 amp_dtype=amp_dtype,
+                spectral_arch=expected_branch_ckpts[br].get("spectral_arch") if br == "spectral" else None,
             )
             exp_sig = build_extraction_signature(
                 branch=br,

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -49,6 +49,10 @@ class CommonProcess:
         jpeg_prob: float = 0.0,
         jpeg_quality_range: Tuple[int, int] = (70, 95),
         fixed_jpeg_quality: Optional[int] = None,
+        blur_prob: float = 0.0,
+        blur_sigma_range: Tuple[float, float] = (0.3, 1.2),
+        resize_jitter_prob: float = 0.0,
+        resize_jitter_scale_range: Tuple[float, float] = (0.75, 0.95),
         alpha_bg_color: Tuple[int, int, int] = (128, 128, 128),
         seed: Optional[int] = None,
         is_train: Optional[bool] = None,
@@ -63,6 +67,10 @@ class CommonProcess:
             jpeg_prob: Xác suất nén JPEG giả lập khi `mode='train'` (Baseline = 0.0).
             jpeg_quality_range: Khoảng chất lượng JPEG (min_q, max_q) khi bật `jpeg_prob > 0`.
             fixed_jpeg_quality: Chất lượng JPEG cố định (1..100) dùng riêng khi kiểm tra độ bền (Robustness).
+            blur_prob: Xác suất làm mờ Gaussian nhẹ khi `mode='train'` (chuẩn CNNDetection, mặc định 0.0).
+            blur_sigma_range: Dải độ lệch chuẩn Gaussian Blur (min_sigma, max_sigma), mặc định (0.3, 1.2).
+            resize_jitter_prob: Xác suất thu nhỏ nhẹ rồi phóng về kích thước gốc khi `mode='train'` (mặc định 0.0).
+            resize_jitter_scale_range: Dải tỷ lệ thu nhỏ (min_scale, max_scale), mặc định (0.75, 0.95).
             alpha_bg_color: Màu nền RGB trung tính khi trộn ảnh có kênh trong suốt Alpha.
             seed: Hạt giống ngẫu nhiên phục vụ tái lập thực nghiệm.
             is_train: Tham số tương thích ngược (chỉ dùng khi không truyền `mode` tường minh).
@@ -88,11 +96,25 @@ class CommonProcess:
             raise ValueError(f"flip_prob phải thuộc [0.0, 1.0], nhận được: {flip_prob}.")
         if not (0.0 <= jpeg_prob <= 1.0):
             raise ValueError(f"jpeg_prob phải thuộc [0.0, 1.0], nhận được: {jpeg_prob}.")
+        if not (0.0 <= blur_prob <= 1.0):
+            raise ValueError(f"blur_prob phải thuộc [0.0, 1.0], nhận được: {blur_prob}.")
+        if not (0.0 <= resize_jitter_prob <= 1.0):
+            raise ValueError(f"resize_jitter_prob phải thuộc [0.0, 1.0], nhận được: {resize_jitter_prob}.")
 
         q_min, q_max = jpeg_quality_range
         if not (1 <= q_min <= q_max <= 100):
             raise ValueError(
                 f"jpeg_quality_range phải thỏa 1 <= min <= max <= 100, nhận được: {jpeg_quality_range}."
+            )
+        b_min, b_max = float(blur_sigma_range[0]), float(blur_sigma_range[1])
+        if not (0.0 < b_min <= b_max <= 10.0):
+            raise ValueError(
+                f"blur_sigma_range phải thỏa 0 < min <= max <= 10, nhận được: {blur_sigma_range}."
+            )
+        rs_min, rs_max = float(resize_jitter_scale_range[0]), float(resize_jitter_scale_range[1])
+        if not (0.2 <= rs_min <= rs_max <= 1.0):
+            raise ValueError(
+                f"resize_jitter_scale_range phải thỏa 0.2 <= min <= max <= 1.0, nhận được: {resize_jitter_scale_range}."
             )
         if fixed_jpeg_quality is not None and (
             isinstance(fixed_jpeg_quality, bool) or not (1 <= fixed_jpeg_quality <= 100)
@@ -111,6 +133,14 @@ class CommonProcess:
                 f"Tham số jpeg_prob={jpeg_prob} chỉ dùng cho mode='train' (hiện tại mode='{mode}'). "
                 f"Nếu muốn kiểm tra độ bền nén JPEG khi đánh giá, hãy dùng fixed_jpeg_quality."
             )
+        if mode != "train" and blur_prob > 0.0:
+            raise ValueError(
+                f"Tham số blur_prob={blur_prob} chỉ dùng cho mode='train' (hiện tại mode='{mode}')."
+            )
+        if mode != "train" and resize_jitter_prob > 0.0:
+            raise ValueError(
+                f"Tham số resize_jitter_prob={resize_jitter_prob} chỉ dùng cho mode='train' (hiện tại mode='{mode}')."
+            )
         if len(alpha_bg_color) != 3 or any(not (0 <= c <= 255) for c in alpha_bg_color):
             raise ValueError(f"alpha_bg_color phải là bộ 3 giá trị RGB [0..255]: {alpha_bg_color}.")
         if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0):
@@ -123,6 +153,10 @@ class CommonProcess:
         self.jpeg_prob = float(jpeg_prob) if self.mode == "train" else 0.0
         self.jpeg_quality_range = (int(q_min), int(q_max))
         self.fixed_jpeg_quality = fixed_jpeg_quality
+        self.blur_prob = float(blur_prob) if self.mode == "train" else 0.0
+        self.blur_sigma_range = (b_min, b_max)
+        self.resize_jitter_prob = float(resize_jitter_prob) if self.mode == "train" else 0.0
+        self.resize_jitter_scale_range = (rs_min, rs_max)
         self.alpha_bg_color = tuple(int(c) for c in alpha_bg_color)
         self.seed = seed
 
@@ -272,6 +306,34 @@ class CommonProcess:
             return compressed.convert("RGB")
 
     @staticmethod
+    def _apply_gaussian_blur(img: Image.Image, sigma: float) -> Image.Image:
+        """Làm mờ Gaussian nhẹ (chuẩn CNNDetection — Wang et al., CVPR 2020)."""
+        return img.filter(ImageFilter.GaussianBlur(radius=float(sigma)))
+
+    @staticmethod
+    def _apply_resize_jitter(
+        img: Image.Image,
+        scale: float,
+        rng: np.random.Generator,
+    ) -> Image.Image:
+        """
+        Thu nhỏ nhẹ theo tỷ lệ `scale` (0.75–0.95) rồi phóng lại đúng kích thước gốc `(W, H)`
+        (giả lập suy hao tần số cao / nội suy tái lấy mẫu của mạng xã hội và generator nén mịn).
+        """
+        w, h = img.size
+        new_w = max(16, int(round(w * float(scale))))
+        new_h = max(16, int(round(h * float(scale))))
+        if new_w == w and new_h == h:
+            return img
+        down_resample = (
+            Image.Resampling.BILINEAR
+            if float(rng.random()) < 0.5
+            else Image.Resampling.BICUBIC
+        )
+        small = img.resize((new_w, new_h), resample=down_resample)
+        return small.resize((w, h), resample=Image.Resampling.BICUBIC)
+
+    @staticmethod
     def _reflect_pad_if_needed(
         img: Image.Image, target_size: int
     ) -> Tuple[Image.Image, bool, Tuple[int, int, int, int]]:
@@ -408,7 +470,25 @@ class CommonProcess:
         if is_flipped:
             img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
 
-        # 3. Công tắc nén JPEG đồng bộ trên ảnh nguồn (Baseline tắt: jpeg_quality = None)
+        # 3A. Công tắc Resize-Jitter (thu nhỏ nhẹ rồi phóng lại trước Blur/JPEG, chỉ khi mode='train')
+        applied_resize_scale: Optional[float] = None
+        if self.mode == "train" and self.resize_jitter_prob > 0.0:
+            assert rng is not None
+            if rng.random() < self.resize_jitter_prob:
+                s_min, s_max = self.resize_jitter_scale_range
+                applied_resize_scale = float(rng.uniform(s_min, s_max)) if s_max > s_min else float(s_min)
+                img = self._apply_resize_jitter(img, applied_resize_scale, rng)
+
+        # 3B. Công tắc Gaussian Blur nhẹ (chuẩn CNNDetection, chỉ khi mode='train')
+        applied_blur_sigma: Optional[float] = None
+        if self.mode == "train" and self.blur_prob > 0.0:
+            assert rng is not None
+            if rng.random() < self.blur_prob:
+                b_min, b_max = self.blur_sigma_range
+                applied_blur_sigma = float(rng.uniform(b_min, b_max)) if b_max > b_min else float(b_min)
+                img = self._apply_gaussian_blur(img, applied_blur_sigma)
+
+        # 3C. Công tắc nén JPEG đồng bộ trên ảnh nguồn (Baseline tắt: jpeg_quality = None)
         applied_jpeg_q: Optional[int] = None
         if self.fixed_jpeg_quality is not None:
             applied_jpeg_q = int(self.fixed_jpeg_quality)
@@ -434,6 +514,8 @@ class CommonProcess:
             "was_padded": was_padded,
             "padding": padding_info,
             "jpeg_quality": applied_jpeg_q,
+            "blur_sigma": applied_blur_sigma,
+            "resize_scale": applied_resize_scale,
             "orig_size": orig_size,
             "native_crop_box": native_crop_box,
             "sample_id": sample_id,
@@ -453,6 +535,8 @@ class CommonProcess:
             "was_padded": bool(out["was_padded"]),
             "padding": np.asarray(out["padding"], dtype=np.int64),
             "jpeg_quality": -1 if out["jpeg_quality"] is None else int(out["jpeg_quality"]),
+            "blur_sigma": 0.0 if out.get("blur_sigma") is None else float(out["blur_sigma"]),
+            "resize_scale": 1.0 if out.get("resize_scale") is None else float(out["resize_scale"]),
             "orig_size": np.asarray(out["orig_size"], dtype=np.int64),
             "native_crop_box": np.asarray(out["native_crop_box"], dtype=np.int64),
             "sample_id": "" if out["sample_id"] is None else str(out["sample_id"]),

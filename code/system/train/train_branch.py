@@ -319,11 +319,36 @@ def _current_param_tensor(model: nn.Module, param_name: str) -> torch.Tensor:
     return dict(model.named_parameters())[param_name].detach().cpu()
 
 
+class LabelSmoothingBCEWithLogitsLoss(nn.Module):
+    """
+    BCEWithLogitsLoss kèm Label Smoothing chỉ áp dụng lúc `model.training == True`.
+    Khi `model.eval()` (trong `evaluate()`), tự động quay về BCE chuẩn (smoothing=0)
+    để `val_loss` và `test_loss` so sánh công bằng tuyệt đối với Baseline.
+    """
+
+    def __init__(self, model: nn.Module, label_smoothing: float = 0.0) -> None:
+        super().__init__()
+        if not (0.0 <= float(label_smoothing) < 1.0):
+            raise ValueError(f"label_smoothing phải thuộc [0.0, 1.0), nhận được: {label_smoothing}")
+        self._model_ref: List[nn.Module] = [model]
+        self.label_smoothing: float = float(label_smoothing)
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        y = targets.float()
+        if self.label_smoothing > 0.0 and self._model_ref[0].training:
+            y = y * (1.0 - self.label_smoothing) + 0.5 * self.label_smoothing
+        return nn.functional.binary_cross_entropy_with_logits(logits.float(), y)
+
+
 def build_branch_model(
     branch: str,
     pretrained: bool,
     dropout: float,
     trainable_stages: Union[str, int, Sequence[int]],
+    spectral_in_channels: int = 1,
+    spectral_use_radius_coord: bool = False,
+    spectral_use_radial_head: bool = False,
+    spectral_num_radial_bins: int = 64,
 ) -> nn.Module:
     """Khởi tạo mô hình nhánh tuân thủ hợp đồng BranchBase."""
     if branch == "spatial":
@@ -340,7 +365,13 @@ def build_branch_model(
                 "Nhánh 'spectral' yêu cầu class `SpectralBranch` trong `code/system/branch/FFT.py`, "
                 f"nhưng chưa sẵn sàng ({exc}). Hãy hoàn thiện `FFT.py` trước khi chạy `--branch spectral`."
             ) from exc
-        return SpectralBranch(dropout=dropout)
+        return SpectralBranch(
+            dropout=dropout,
+            in_channels=int(spectral_in_channels),
+            use_radius_coord=bool(spectral_use_radius_coord),
+            use_radial_head=bool(spectral_use_radial_head),
+            num_radial_bins=int(spectral_num_radial_bins),
+        )
 
     raise ValueError(f"train_branch.py chỉ hỗ trợ 'spatial' hoặc 'spectral', nhận được: {branch!r}")
 
@@ -415,6 +446,47 @@ def resolve_config(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(f"--max-norm phải là số hữu hạn >= 0, nhận được: {max_norm}")
     if not (0.0 <= float(args.jpeg_prob) <= 1.0):
         raise ValueError(f"--jpeg-prob phải trong [0.0, 1.0], nhận được: {args.jpeg_prob}")
+    if len(args.jpeg_quality_range) != 2:
+        raise ValueError(f"--jpeg-quality-range phải gồm đúng 2 số nguyên (min_q max_q), nhận được: {args.jpeg_quality_range}")
+    jq_min, jq_max = int(args.jpeg_quality_range[0]), int(args.jpeg_quality_range[1])
+    if not (1 <= jq_min <= jq_max <= 100):
+        raise ValueError(
+            f"--jpeg-quality-range phải thỏa 1 <= min_q <= max_q <= 100, nhận được: ({jq_min}, {jq_max})"
+        )
+    jpeg_quality_range = (jq_min, jq_max)
+    if not (0.0 <= float(args.blur_prob) <= 1.0):
+        raise ValueError(f"--blur-prob phải trong [0.0, 1.0], nhận được: {args.blur_prob}")
+    if len(args.blur_sigma_range) != 2:
+        raise ValueError(f"--blur-sigma-range phải gồm đúng 2 số thực, nhận được: {args.blur_sigma_range}")
+    bs_min, bs_max = float(args.blur_sigma_range[0]), float(args.blur_sigma_range[1])
+    if not (0.0 < bs_min <= bs_max <= 10.0):
+        raise ValueError(f"--blur-sigma-range phải thỏa 0 < min <= max <= 10, nhận được: ({bs_min}, {bs_max})")
+    blur_sigma_range = (bs_min, bs_max)
+
+    if not (0.0 <= float(args.resize_jitter_prob) <= 1.0):
+        raise ValueError(f"--resize-jitter-prob phải trong [0.0, 1.0], nhận được: {args.resize_jitter_prob}")
+    if len(args.resize_jitter_scale_range) != 2:
+        raise ValueError(
+            f"--resize-jitter-scale-range phải gồm đúng 2 số thực, nhận được: {args.resize_jitter_scale_range}"
+        )
+    rs_min, rs_max = float(args.resize_jitter_scale_range[0]), float(args.resize_jitter_scale_range[1])
+    if not (0.2 <= rs_min <= rs_max <= 1.0):
+        raise ValueError(
+            f"--resize-jitter-scale-range phải thỏa 0.2 <= min <= max <= 1.0, nhận được: ({rs_min}, {rs_max})"
+        )
+    resize_jitter_scale_range = (rs_min, rs_max)
+
+    label_smoothing = float(args.label_smoothing)
+    if not math.isfinite(label_smoothing) or not (0.0 <= label_smoothing < 1.0):
+        raise ValueError(f"--label-smoothing phải trong [0.0, 1.0), nhận được: {label_smoothing}")
+
+    fft_mode = str(args.fft_mode)
+    fft_use_hann = bool(args.fft_use_hann)
+    spectral_use_radial = bool(args.spectral_radial)
+    spectral_in_channels = 4 if fft_mode == "ycbcr_residual" else 1
+    spectral_num_radial_bins = int(args.spectral_radial_bins)
+    if spectral_num_radial_bins < 8:
+        raise ValueError(f"--spectral-radial-bins phải >= 8, nhận được: {spectral_num_radial_bins}")
     if patience <= 0:
         raise ValueError(f"--patience phải > 0, nhận được: {patience}")
 
@@ -442,6 +514,8 @@ def resolve_config(args: argparse.Namespace) -> Dict[str, Any]:
             ablation_tags.append(f"view_{spatial_view_mode}")
         if jpeg_prob > 0.0:
             ablation_tags.append(f"jpeg_{jpeg_prob:g}")
+            if jpeg_quality_range != (70, 95):
+                ablation_tags.append(f"q{jpeg_quality_range[0]}_{jpeg_quality_range[1]}")
         if args.branch == "spatial" and not pretrained_flag:
             ablation_tags.append("scratch")
         if not math.isclose(dropout, defaults["dropout"], rel_tol=1e-9, abs_tol=1e-12):
@@ -516,6 +590,19 @@ def resolve_config(args: argparse.Namespace) -> Dict[str, Any]:
         "trainable_stages": trainable_stages,
         "spatial_view_mode": str(args.spatial_view_mode),
         "jpeg_prob": float(args.jpeg_prob),
+        "jpeg_quality_range": list(jpeg_quality_range),
+        "blur_prob": float(args.blur_prob),
+        "blur_sigma_range": list(blur_sigma_range),
+        "resize_jitter_prob": float(args.resize_jitter_prob),
+        "resize_jitter_scale_range": list(resize_jitter_scale_range),
+        "label_smoothing": label_smoothing,
+        "fft_mode": fft_mode,
+        "fft_use_hann": fft_use_hann,
+        "fft_remove_dc": True,
+        "spectral_in_channels": spectral_in_channels,
+        "spectral_use_radius_coord": spectral_use_radial,
+        "spectral_use_radial_head": spectral_use_radial,
+        "spectral_num_radial_bins": spectral_num_radial_bins,
         "pretrained": not bool(args.no_pretrained),
         "use_amp_flag": not bool(args.no_amp),
     }
@@ -555,6 +642,14 @@ def _build_branch_dataloaders(cfg: Dict[str, Any]) -> Tuple[Any, Any, Any]:
         active_branches=(cfg["branch"],),
         spatial_view_mode=cfg["spatial_view_mode"],
         jpeg_prob=cfg["jpeg_prob"],
+        jpeg_quality_range=tuple(int(q) for q in cfg.get("jpeg_quality_range", (70, 95))),
+        blur_prob=float(cfg.get("blur_prob", 0.0)),
+        blur_sigma_range=tuple(float(s) for s in cfg.get("blur_sigma_range", (0.3, 1.2))),
+        resize_jitter_prob=float(cfg.get("resize_jitter_prob", 0.0)),
+        resize_jitter_scale_range=tuple(float(s) for s in cfg.get("resize_jitter_scale_range", (0.75, 0.95))),
+        fft_mode=str(cfg.get("fft_mode", "raw")),
+        fft_use_hann=bool(cfg.get("fft_use_hann", False)),
+        fft_remove_dc=bool(cfg.get("fft_remove_dc", True)),
         seed=cfg["seed"],
         persistent_workers=cfg["persistent_workers"],
     )
@@ -606,9 +701,35 @@ def validate_and_sync_resume(
             f"Không thể resume checkpoint của nhánh '{ckpt_branch}' vào nhánh '{cfg['branch']}'!"
         )
 
-    float_fields = {"backbone_lr", "head_lr", "weight_decay", "dropout", "min_delta", "max_norm", "jpeg_prob"}
-    int_fields = {"warmup_epochs", "total_epochs", "patience", "batch_size", "seed"}
-    bool_fields = {"pretrained", "use_amp_flag", "deterministic"}
+    float_fields = {
+        "backbone_lr",
+        "head_lr",
+        "weight_decay",
+        "dropout",
+        "min_delta",
+        "max_norm",
+        "jpeg_prob",
+        "blur_prob",
+        "resize_jitter_prob",
+        "label_smoothing",
+    }
+    int_fields = {
+        "warmup_epochs",
+        "total_epochs",
+        "patience",
+        "batch_size",
+        "seed",
+        "spectral_in_channels",
+        "spectral_num_radial_bins",
+    }
+    bool_fields = {
+        "pretrained",
+        "use_amp_flag",
+        "deterministic",
+        "fft_use_hann",
+        "spectral_use_radius_coord",
+        "spectral_use_radial_head",
+    }
     resume_check_fields = (
         "branch",
         "warmup_epochs",
@@ -625,6 +746,16 @@ def validate_and_sync_resume(
         "seed",
         "deterministic",
         "jpeg_prob",
+        "jpeg_quality_range",
+        "blur_prob",
+        "resize_jitter_prob",
+        "label_smoothing",
+        "fft_mode",
+        "fft_use_hann",
+        "spectral_in_channels",
+        "spectral_use_radius_coord",
+        "spectral_use_radial_head",
+        "spectral_num_radial_bins",
         "spatial_view_mode",
         "pretrained",
         "use_amp_flag",
@@ -648,6 +779,8 @@ def validate_and_sync_resume(
             )
         elif check_k in bool_fields:
             matched = bool(old_val) == bool(new_val)
+        elif check_k == "jpeg_quality_range":
+            matched = tuple(int(x) for x in old_val) == tuple(int(x) for x in new_val)
         else:
             matched = str(old_val) == str(new_val)
 
@@ -853,7 +986,11 @@ def train_spatial_two_phase(
         secondary_metric="balanced_acc",
         mode="max",
     )
-    criterion = nn.BCEWithLogitsLoss()
+    criterion: nn.Module = (
+        LabelSmoothingBCEWithLogitsLoss(model, label_smoothing=float(cfg.get("label_smoothing", 0.0)))
+        if float(cfg.get("label_smoothing", 0.0)) > 0.0
+        else nn.BCEWithLogitsLoss()
+    )
     all_history: List[Dict[str, Any]] = []
 
     # Kiểm tra trạng thái checkpoint & đồng bộ best_ckpt_path nếu đang chạy `--resume`
@@ -1121,7 +1258,11 @@ def train_spectral_e2e(
         secondary_metric="balanced_acc",
         mode="max",
     )
-    criterion = nn.BCEWithLogitsLoss()
+    criterion: nn.Module = (
+        LabelSmoothingBCEWithLogitsLoss(model, label_smoothing=float(cfg.get("label_smoothing", 0.0)))
+        if float(cfg.get("label_smoothing", 0.0)) > 0.0
+        else nn.BCEWithLogitsLoss()
+    )
 
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -1308,6 +1449,47 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trainable-stages", type=str, default="all", help="Mặc định Baseline='all'. Chỉ dùng ablation khi cần.")
     parser.add_argument("--spatial-view-mode", type=str, default="native", choices=("native", "global"))
     parser.add_argument("--jpeg-prob", type=float, default=0.0)
+    parser.add_argument(
+        "--jpeg-quality-range",
+        nargs=2,
+        type=int,
+        default=[70, 95],
+        metavar=("MIN_Q", "MAX_Q"),
+        help="Dải chất lượng nén JPEG (min_q max_q) khi bật --jpeg-prob > 0 (mặc định: 70 95).",
+    )
+    parser.add_argument("--blur-prob", type=float, default=0.0, help="Xác suất làm mờ Gaussian nhẹ khi train (VD: 0.25).")
+    parser.add_argument(
+        "--blur-sigma-range",
+        nargs=2,
+        type=float,
+        default=[0.3, 1.2],
+        metavar=("MIN_S", "MAX_S"),
+        help="Dải sigma Gaussian Blur khi bật --blur-prob > 0 (mặc định: 0.3 1.2).",
+    )
+    parser.add_argument("--resize-jitter-prob", type=float, default=0.0, help="Xác suất Resize-Jitter khi train (VD: 0.20).")
+    parser.add_argument(
+        "--resize-jitter-scale-range",
+        nargs=2,
+        type=float,
+        default=[0.75, 0.95],
+        metavar=("MIN_SC", "MAX_SC"),
+        help="Dải tỷ lệ thu nhỏ Resize-Jitter khi bật --resize-jitter-prob > 0 (mặc định: 0.75 0.95).",
+    )
+    parser.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing cho BCE khi train (VD: 0.02).")
+    parser.add_argument(
+        "--fft-mode",
+        type=str,
+        default="raw",
+        choices=("raw", "gaussian_residual", "ycbcr_residual"),
+        help="Chế độ tiền xử lý phổ 2D FFT cho nhánh spectral (mặc định: 'raw').",
+    )
+    parser.add_argument("--fft-use-hann", action="store_true", help="Bật cửa sổ Hann 2D chống rò rỉ phổ biên cho nhánh spectral.")
+    parser.add_argument(
+        "--spectral-radial",
+        action="store_true",
+        help="Bật kênh tọa độ bán kính r vào CoordConv + nhánh Azimuthal 1D Radial Spectrum Head cho nhánh spectral.",
+    )
+    parser.add_argument("--spectral-radial-bins", type=int, default=64, help="Số vòng tròn đồng tâm cho RadialSpectrumHead (mặc định: 64).")
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--no-amp", action="store_true")
 
@@ -1356,8 +1538,16 @@ def main() -> None:
         f"  + Cấu hình    : total_epochs={cfg['total_epochs']} (warmup={cfg['warmup_epochs']}, finetune={cfg['finetune_epochs']}) | "
         f"batch={cfg['batch_size']}/{cfg['eval_batch_size']} | workers={cfg['num_workers']} "
         f"(eval_w={cfg['eval_workers']}, persist={cfg['persistent_workers']}) | "
-        f"patience={cfg['patience']} | stages={cfg['trainable_stages']}"
+        f"patience={cfg['patience']} | stages={cfg['trainable_stages']} | "
+        f"jpeg_prob={cfg['jpeg_prob']} (Q={tuple(cfg['jpeg_quality_range'])}) | "
+        f"blur={cfg['blur_prob']} | resize_jitter={cfg['resize_jitter_prob']} | ls={cfg['label_smoothing']}"
     )
+    if cfg["branch"] == "spectral":
+        print(
+            f"  + SpectralCfg : fft_mode={cfg['fft_mode']} (in_ch={cfg['spectral_in_channels']}) | "
+            f"hann={cfg['fft_use_hann']} | radius_coord={cfg['spectral_use_radius_coord']} | "
+            f"radial_head={cfg['spectral_use_radial_head']} (bins={cfg['spectral_num_radial_bins']})"
+        )
 
     # Nạp DataLoader CHỈ kích hoạt đúng 1 nhánh để tiết kiệm tải CPU
     t0_all = time.perf_counter()
@@ -1368,6 +1558,10 @@ def main() -> None:
         pretrained=cfg["pretrained"],
         dropout=cfg["dropout"],
         trainable_stages=cfg["trainable_stages"],
+        spectral_in_channels=cfg["spectral_in_channels"],
+        spectral_use_radius_coord=cfg["spectral_use_radius_coord"],
+        spectral_use_radial_head=cfg["spectral_use_radial_head"],
+        spectral_num_radial_bins=cfg["spectral_num_radial_bins"],
     ).to(device)
     print(
         f"  + Mô hình     : {model.__class__.__name__} | input_key='{model.input_key}' | "
