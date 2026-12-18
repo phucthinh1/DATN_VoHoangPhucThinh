@@ -631,16 +631,26 @@ def main() -> None:
     if blur_rows_1_4:
         write_csv(blur_rows_1_4, OUT_DIR / "table_1_4b_blur_stageA_vs_stageBC.csv")
 
-    master_md = "\n\n---\n\n".join(
-        [
-            "# TỔNG HỢP BẢNG THỰC NGHIỆM NỘI BỘ HỆ THỐNG 3 NHÁNH — CHƯƠNG 4",
-            md_1_1,
-            md_1_2a,
-            md_1_2b,
-            md_1_3,
-            md_1_4,
-        ]
-    )
+    master_sections = [
+        "# TỔNG HỢP BẢNG THỰC NGHIỆM CHƯƠNG 4 (NỘI BỘ HỆ THỐNG 3 NHÁNH & ĐỐI SÁNH SOTA SPAI)",
+        md_1_1,
+        md_1_2a,
+        md_1_2b,
+        md_1_3,
+        md_1_4,
+    ]
+    # Tự động tích hợp Bảng 1.5 (SPAI vs ★ Calibrated) nếu đã có kết quả đánh giá SPAI trên Defactify
+    try:
+        from generate_table_1_5_spai_vs_calibrated import build_markdown as build_md_1_5, load_all_scenarios as load_1_5, write_csvs as write_csvs_1_5
+        data_1_5 = load_1_5()
+        md_1_5 = build_md_1_5(data_1_5)
+        (OUT_DIR / "table_1_5_spai_vs_calibrated.md").write_text(md_1_5, encoding="utf-8")
+        write_csvs_1_5(data_1_5)
+        master_sections.append(md_1_5.strip())
+    except Exception as exc_1_5:
+        print(f"[INFO] Bỏ qua tự động ghép Bảng 1.5: {exc_1_5}")
+
+    master_md = "\n\n---\n\n".join(master_sections)
     master_path = OUT_DIR / "ALL_CHAPTER4_TABLES.md"
     master_path.write_text(master_md + "\n", encoding="utf-8")
 
